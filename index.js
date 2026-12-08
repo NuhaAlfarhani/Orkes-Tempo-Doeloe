@@ -373,13 +373,6 @@ async function tambahLagu(interaction, query) {
       flags: MessageFlags.Ephemeral,
     });
   }
-  
-  if (!res || !res.tracks.length) {
-    if (!player.playing && !player.paused && player.queue.tracks.length === 0) {
-      mulaiTimerIdle(player);
-    }
-    return interaction.editReply("Lagu nggak ketemu, coba kata kunci atau link lain.");
-  }
 
   await interaction.deferReply();
 
@@ -398,6 +391,9 @@ async function tambahLagu(interaction, query) {
   const res = await player.search({ query }, interaction.user);
 
   if (!res || !res.tracks.length) {
+    if (!player.playing && !player.paused && player.queue.tracks.length === 0) {
+      mulaiTimerIdle(player);
+    }
     return interaction.editReply("Lagu nggak ketemu, coba kata kunci atau link lain.");
   }
 
@@ -621,6 +617,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (commandName === "skip") {
         if (player.queue.tracks.length === 0) {
           await player.stopPlaying();
+          hapusPesanTerakhir(player.guildId);
+          mulaiTimerIdle(player);
           return interaction.reply("⏭️ Lagu dilewati. Antrean udah kosong.");
         }
         await player.skip();
@@ -774,6 +772,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (interaction.customId === "btn_skip") {
         if (player.queue.tracks.length === 0) {
           await player.stopPlaying();
+          hapusPesanTerakhir(player.guildId);
+          mulaiTimerIdle(player);
           return interaction.reply({
             content: `⏭️ <@${interaction.user.id}> melewati lagu. Antrean kosong.`,
           });
