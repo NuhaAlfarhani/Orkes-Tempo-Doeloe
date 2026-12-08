@@ -22,15 +22,29 @@ const client = new Client({
   ],
 });
 
+const nodes = [
+  {
+    id: "main-node",
+    host: process.env.LAVALINK_HOST || "localhost",
+    port: Number(process.env.LAVALINK_PORT) || 2333,
+    authorization: process.env.LAVALINK_PASSWORD || "youshallnotpass",
+    secure: process.env.LAVALINK_SECURE === "true",
+  },
+];
+
+// Opsional: node cadangan kalau node utama lagi down/restart
+if (process.env.LAVALINK_HOST_2) {
+  nodes.push({
+    id: "backup-node",
+    host: process.env.LAVALINK_HOST_2,
+    port: Number(process.env.LAVALINK_PORT_2) || 443,
+    authorization: process.env.LAVALINK_PASSWORD_2 || "youshallnotpass",
+    secure: process.env.LAVALINK_SECURE_2 === "true",
+  });
+}
+
 client.lavalink = new LavalinkManager({
-  nodes: [
-    {
-      id: "main-node",
-      host: "localhost",
-      port: 2333,
-      authorization: "youshallnotpass",
-    },
-  ],
+  nodes,
   sendToShard: (guildId, payload) => {
     const guild = client.guilds.cache.get(guildId);
     if (guild) guild.shard.send(payload);
@@ -359,6 +373,13 @@ async function tambahLagu(interaction, query) {
       flags: MessageFlags.Ephemeral,
     });
   }
+  
+  if (!res || !res.tracks.length) {
+    if (!player.playing && !player.paused && player.queue.tracks.length === 0) {
+      mulaiTimerIdle(player);
+    }
+    return interaction.editReply("Lagu nggak ketemu, coba kata kunci atau link lain.");
+  }
 
   await interaction.deferReply();
 
@@ -377,9 +398,6 @@ async function tambahLagu(interaction, query) {
   const res = await player.search({ query }, interaction.user);
 
   if (!res || !res.tracks.length) {
-    if (!player.playing && !player.paused && player.queue.tracks.length === 0) {
-      mulaiTimerIdle(player);
-    }
     return interaction.editReply("Lagu nggak ketemu, coba kata kunci atau link lain.");
   }
 
@@ -603,8 +621,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (commandName === "skip") {
         if (player.queue.tracks.length === 0) {
           await player.stopPlaying();
-          hapusPesanTerakhir(player.guildId);
-          mulaiTimerIdle(player);
           return interaction.reply("⏭️ Lagu dilewati. Antrean udah kosong.");
         }
         await player.skip();
@@ -758,8 +774,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (interaction.customId === "btn_skip") {
         if (player.queue.tracks.length === 0) {
           await player.stopPlaying();
-          hapusPesanTerakhir(player.guildId);
-          mulaiTimerIdle(player);
           return interaction.reply({
             content: `⏭️ <@${interaction.user.id}> melewati lagu. Antrean kosong.`,
           });
