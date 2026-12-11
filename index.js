@@ -1,6 +1,7 @@
 require("dotenv").config();
 const {
   ActionRowBuilder,
+  ActivityType,
   ButtonBuilder,
   ButtonStyle,
   Client,
@@ -55,15 +56,19 @@ client.lavalink = new LavalinkManager({
     username: "MusicBot",
   },
   playerOptions: {
-    defaultSearchPlatform: "ytmsearch",
+    defaultSearchPlatform: "ytsearch",
   },
 });
 
 const pesanTerakhir = new Map();
 // Menyimpan referensi lagu per tombol "Play Upcoming" -> key: interaction.id
 const daftarPlayNext = new Map();
+// Cache sementara lirik (otomatis bersih 10 menit biar RAM tetap enteng)
+const cacheLirik = new Map();
+
 const WAKTU_VC_KOSONG_MS = 60 * 1000; // 1 menit
 const WAKTU_IDLE_MS = 3 * 60 * 1000;  // 3 menit
+const WAKTU_CACHE_LIRIK_MS = 10 * 60 * 1000; // 10 menit
 
 const timerKosong = new Map(); // guildId -> { timeout, autoPaused }
 const timerIdle = new Map();   // guildId -> timeout
@@ -110,11 +115,46 @@ function mulaiTimerIdle(player) {
 const commands = [
   new SlashCommandBuilder()
     .setName("play")
-    .setDescription("Putar lagu dari judul atau link YouTube / YT Music")
+    .setDescription("Putar lagu dari judul atau link YouTube / YT Music / Spotify")
     .addStringOption((opt) =>
       opt
         .setName("lagu")
         .setDescription("Judul lagu atau link")
+        .setRequired(true)
+    ),
+  new SlashCommandBuilder()
+    .setName("lyrics")
+    .setDescription("Tampilkan lirik lagu yang sedang diputar (otomatis aksara Latin)")
+    .addStringOption((opt) =>
+      opt
+        .setName("tampilan")
+        .setDescription("Tampilkan ke semua orang di chat atau hanya ke kamu")
+        .addChoices(
+          { name: "Private (hanya aku yang lihat)", value: "private" },
+          { name: "Public (tampilkan di chat)", value: "public" }
+        )
+        .setRequired(false)
+    )
+    .addStringOption((opt) =>
+      opt
+        .setName("judul")
+        .setDescription("Cari judul lagu manual (kosongkan untuk lagu yang sedang diputar)")
+        .setRequired(false)
+    )
+    .addBooleanOption((opt) =>
+      opt
+        .setName("latin")
+        .setDescription("Ubah aksara Jepang/Korea/Mandarin/dll. ke huruf Latin (default: ya)")
+        .setRequired(false)
+    ),
+  new SlashCommandBuilder()
+    .setName("jump")
+    .setDescription("Lompat langsung ke urutan lagu tertentu di antrean")
+    .addIntegerOption((opt) =>
+      opt
+        .setName("nomor")
+        .setDescription("Nomor urutan lagu tujuan (cek di /queue)")
+        .setMinValue(1)
         .setRequired(true)
     ),
   new SlashCommandBuilder()
@@ -156,6 +196,9 @@ const commands = [
   new SlashCommandBuilder()
     .setName("stop")
     .setDescription("Hentikan musik dan keluarkan bot dari voice channel"),
+  new SlashCommandBuilder()
+    .setName("help")
+    .setDescription("Lihat daftar seluruh command dan cara pakainya"),
 ].map((cmd) => cmd.toJSON());
 
 // --- Fungsi Bantuan ---
@@ -175,6 +218,363 @@ function formatDurasi(track) {
 function potongTeks(teks, max = 65) {
   if (!teks) return "-";
   return teks.length > max ? `${teks.slice(0, max - 3)}...` : teks;
+}
+
+const STATUS_IDLE = "Open Req 24 jam, no VCS (Voice Chat Sepi)";
+
+function setStatusIdle() {
+  if (!client.user) return;
+  client.user.setPresence({
+    activities: [
+      {
+        name: STATUS_IDLE,
+        state: STATUS_IDLE,
+        type: ActivityType.Custom,
+      },
+    ],
+    status: "online",
+  });
+}
+
+function setStatusLagu(track, paused = false) {
+  if (!client.user || !track) return;
+  const judul = track.info.title || "Lagu Tanpa Judul";
+  const artis = track.info.author || "Unknown";
+
+  if (paused) {
+    const teks = potongTeks(`⏸️ Dijeda: ${judul} — ${artis}`, 120);
+    return client.user.setPresence({
+      activities: [
+        {
+          name: teks,
+          state: teks,
+          type: ActivityType.Custom,
+        },
+      ],
+      status: "idle",
+    });
+  }
+
+  const teks = potongTeks(`${judul} — ${artis}`, 120);
+  client.user.setPresence({
+    activities: [
+      {
+        name: teks,
+        type: ActivityType.Listening,
+      },
+    ],
+    status: "dnd",
+  });
+}
+
+function resetStatusJikaSepi(excludeGuildId = null) {
+  let fallbackPaused = null;
+  for (const p of client.lavalink.players.values()) {
+    if (p.guildId === excludeGuildId || !p.queue.current) continue;
+    if (p.playing && !p.paused) return setStatusLagu(p.queue.current, false);
+    if (p.paused && !fallbackPaused) fallbackPaused = p.queue.current;
+  }
+  if (fallbackPaused) return setStatusLagu(fallbackPaused, true);
+  setStatusIdle();
+}
+
+// --- Fungsi Lirik & Romanisasi ---
+const REGEX_NON_LATIN =
+  /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff\u0e00-\u0e7f\u0900-\u097f]/;
+
+function mengandungNonLatin(teks) {
+  return REGEX_NON_LATIN.test(teks || "");
+}
+
+function deteksiBahasaNonLatin(teks) {
+  if (/[\u3040-\u30ff]/.test(teks)) return "ja";      // Jepang (Hiragana/Katakana)
+  if (/[\uac00-\ud7af]/.test(teks)) return "ko";      // Korea (Hangul)
+  if (/[\u4e00-\u9fff]/.test(teks)) return "zh-CN";   // Mandarin/CJK
+  if (/[\u0e00-\u0e7f]/.test(teks)) return "th";      // Thailand
+  if (/[\u0400-\u04ff]/.test(teks)) return "ru";      // Kiril/Rusia
+  if (/[\u0600-\u06ff]/.test(teks)) return "ar";      // Arab
+  if (/[\u0900-\u097f]/.test(teks)) return "hi";      // Hindi/Devanagari
+  return "auto";
+}
+
+function bersihkanJudulLagu(judul) {
+  if (!judul) return "";
+  return judul
+    .replace(/\[[^\]]*(official|mv|m\/v|lyric|audio|video|hd|4k|live|ver\.?|version|sub|color coded)[^\]]*\]/gi, "")
+    .replace(/\([^)]*(official|mv|m\/v|lyric|audio|video|hd|4k|live|ver\.?|version|sub|color coded)[^)]*\)/gi, "")
+    .replace(/【[^】]*】/g, "")
+    .replace(/\b(official\s*(music\s*)?video|official\s*audio|lyric\s*video|lyrics?)\b/gi, "")
+    .replace(/\s*\|\s*.*$/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function bersihkanNamaArtis(artis) {
+  if (!artis) return "";
+  return artis
+    .replace(/\s*-\s*Topic$/i, "")
+    .replace(/\b(VEVO|Official)\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function bagiTeksPerBlok(teks, maxKarakter = 1800) {
+  const baris = teks.split("\n");
+  const hasil = [];
+  let buffer = "";
+
+  for (const b of baris) {
+    const potonganBaris = b.length > maxKarakter ? `${b.slice(0, maxKarakter - 3)}...` : b;
+    if (buffer.length + potonganBaris.length + 1 > maxKarakter) {
+      if (buffer.trim()) hasil.push(buffer.trim());
+      buffer = potonganBaris;
+    } else {
+      buffer = buffer ? `${buffer}\n${potonganBaris}` : potonganBaris;
+    }
+  }
+  if (buffer.trim()) hasil.push(buffer.trim());
+  return hasil.length ? hasil : ["*(Lirik kosong)*"];
+}
+
+async function ubahKeAksaraLatin(teks) {
+  if (!mengandungNonLatin(teks)) return teks;
+
+  const sl = deteksiBahasaNonLatin(teks);
+  const potongan = bagiTeksPerBlok(teks, 900);
+  const hasilPotongan = [];
+
+  for (const bagian of potongan) {
+    if (!mengandungNonLatin(bagian)) {
+      hasilPotongan.push(bagian);
+      continue;
+    }
+
+    try {
+      const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(sl)}&tl=en&dt=rm`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+        body: new URLSearchParams({ q: bagian }).toString(),
+        signal: AbortSignal.timeout(6000),
+      });
+
+      if (!res.ok) {
+        hasilPotongan.push(bagian);
+        continue;
+      }
+
+      const data = await res.json();
+      const latin = Array.isArray(data?.[0])
+        ? data[0]
+            .map((item) => (typeof item?.[3] === "string" ? item[3] : ""))
+            .filter(Boolean)
+            .join("\n")
+        : "";
+
+      hasilPotongan.push(latin.trim() || bagian);
+    } catch {
+      hasilPotongan.push(bagian);
+    }
+  }
+
+  return hasilPotongan.join("\n\n");
+}
+
+function ekstrakLirikDariItem(item) {
+  if (item?.plainLyrics && item.plainLyrics.trim()) {
+    return item.plainLyrics.trim();
+  }
+  if (item?.syncedLyrics && item.syncedLyrics.trim()) {
+    return item.syncedLyrics
+      .replace(/^\[\d{2}:\d{2}(?:\.\d{2,3})?\]\s*/gm, "")
+      .trim();
+  }
+  return null;
+}
+
+async function queryLrclib(q) {
+  const url = `https://lrclib.net/api/search?q=${encodeURIComponent(q)}`;
+  const res = await fetch(url, {
+    headers: { "User-Agent": "OrkesTempoDoeloeBot/1.0 (Discord Music Bot)" },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) return [];
+  const data = await res.json();
+  return Array.isArray(data) ? data : [];
+}
+
+async function cariLirikLagu(judulMentah, artisMentah = "", durasiMs = null) {
+  const judulBersih = bersihkanJudulLagu(judulMentah);
+  const artisBersih = bersihkanNamaArtis(artisMentah);
+
+  const kandidatQuery = [];
+  const tambahQuery = (q) => {
+    const bersih = q.replace(/\s+/g, " ").trim();
+    if (bersih && !kandidatQuery.includes(bersih)) kandidatQuery.push(bersih);
+  };
+
+  const judulSudahAdaArtis =
+    artisBersih && judulBersih.toLowerCase().includes(artisBersih.toLowerCase());
+
+  if (artisBersih && !judulSudahAdaArtis && !judulBersih.includes(" - ")) {
+    tambahQuery(`${judulBersih} ${artisBersih}`);
+  }
+  tambahQuery(judulBersih);
+
+  if (judulBersih.includes(" - ")) {
+    const bagian = judulBersih.split(" - ").map((s) => s.trim()).filter(Boolean);
+    if (bagian.length >= 2) {
+      tambahQuery(`${bagian[1]} ${bagian[0]}`);
+      tambahQuery(bagian[1]);
+    }
+  }
+
+  for (const q of kandidatQuery) {
+    try {
+      const hasil = await queryLrclib(q);
+      const valid = hasil.filter((item) => ekstrakLirikDariItem(item));
+      if (!valid.length) continue;
+
+      if (durasiMs && durasiMs > 0) {
+        valid.sort((a, b) => {
+          const diffA = a.duration ? Math.abs(a.duration * 1000 - durasiMs) : Infinity;
+          const diffB = b.duration ? Math.abs(b.duration * 1000 - durasiMs) : Infinity;
+          return diffA - diffB;
+        });
+      }
+
+      const terpilih = valid[0];
+      const teksAsli = ekstrakLirikDariItem(terpilih);
+      if (!teksAsli) continue;
+
+      return {
+        judul: terpilih.trackName || judulBersih,
+        artis: terpilih.artistName || artisBersih || "-",
+        teksAsli,
+      };
+    } catch {
+      continue;
+    }
+  }
+
+  return null;
+}
+
+function simpanCacheLirik(token, data) {
+  cacheLirik.set(token, data);
+  setTimeout(() => cacheLirik.delete(token), WAKTU_CACHE_LIRIK_MS);
+}
+
+function buatPesanLirik(token, halamanDiminta = 1) {
+  const data = cacheLirik.get(token);
+  if (!data) return null;
+
+  const daftarHalaman =
+    data.modeLatin && data.halamanLatin ? data.halamanLatin : data.halamanAsli;
+  const totalHalaman = daftarHalaman.length;
+  const halaman = Math.min(Math.max(1, halamanDiminta), totalHalaman);
+  data.halaman = halaman;
+
+  const labelMode = data.nonLatin
+    ? data.modeLatin
+      ? "Aksara Latin"
+      : "Aksara Asli"
+    : "Standar";
+
+  const embed = new EmbedBuilder()
+    .setColor(0x5865f2)
+    .setTitle(`📝 ${potongTeks(data.judul, 200)}`)
+    .setDescription(daftarHalaman[halaman - 1])
+    .setFooter({
+      text: `${data.artis} • Halaman ${halaman}/${totalHalaman} • ${labelMode} • Sumber: LRCLIB`,
+    });
+
+  if (data.thumbnail) {
+    embed.setThumbnail(data.thumbnail);
+  }
+
+  const tombol = [];
+
+  if (totalHalaman > 1) {
+    tombol.push(
+      new ButtonBuilder()
+        .setCustomId(`lyrics_page_${token}_${halaman - 1}`)
+        .setLabel("Sebelumnya")
+        .setEmoji("◀️")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(halaman <= 1),
+      new ButtonBuilder()
+        .setCustomId(`lyrics_page_${token}_${halaman + 1}`)
+        .setLabel("Berikutnya")
+        .setEmoji("▶️")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(halaman >= totalHalaman)
+    );
+  }
+
+  if (data.nonLatin) {
+    tombol.push(
+      new ButtonBuilder()
+        .setCustomId(`lyrics_toggle_${token}`)
+        .setLabel(data.modeLatin ? "Aksara Asli" : "Aksara Latin")
+        .setEmoji("🔤")
+        .setStyle(ButtonStyle.Secondary)
+    );
+  }
+
+  if (!data.isPublic) {
+    tombol.push(
+      new ButtonBuilder()
+        .setCustomId(`lyrics_share_${token}`)
+        .setLabel(data.sudahDibagikan ? "Sudah Dibagikan" : "Tampilkan di Chat")
+        .setEmoji("📢")
+        .setStyle(data.sudahDibagikan ? ButtonStyle.Secondary : ButtonStyle.Primary)
+        .setDisabled(Boolean(data.sudahDibagikan))
+    );
+  }
+
+  return {
+    embeds: [embed],
+    components: tombol.length ? [new ActionRowBuilder().addComponents(tombol)] : [],
+  };
+}
+
+async function prosesTampilkanLirik(interaction, { track = null, judulManual = null, isPublic = false, pakeLatin = true }) {
+  await interaction.deferReply(isPublic ? {} : { flags: MessageFlags.Ephemeral });
+
+  const judulCari = judulManual || track?.info?.title;
+  const artisCari = judulManual ? "" : track?.info?.author || "";
+  const durasiCari = judulManual ? null : track?.info?.duration ?? track?.info?.length ?? null;
+
+  const hasil = await cariLirikLagu(judulCari, artisCari, durasiCari);
+  if (!hasil) {
+    return interaction.editReply(
+      `Lirik untuk **${judulCari}** nggak ketemu. Coba cari manual pakai \`/lyrics judul:<judul lagu>\` tanpa embel-embel remix/MV.`
+    );
+  }
+
+  const nonLatin = mengandungNonLatin(hasil.teksAsli);
+  let teksLatin = null;
+
+  if (nonLatin) {
+    teksLatin = await ubahKeAksaraLatin(hasil.teksAsli);
+  }
+
+  const token = interaction.id;
+  simpanCacheLirik(token, {
+    judul: hasil.judul,
+    artis: hasil.artis,
+    thumbnail: !judulManual ? track?.info?.artworkUrl || null : null,
+    halamanAsli: bagiTeksPerBlok(hasil.teksAsli, 1800),
+    halamanLatin: teksLatin ? bagiTeksPerBlok(teksLatin, 1800) : null,
+    nonLatin,
+    modeLatin: nonLatin ? pakeLatin : false,
+    isPublic,
+    sudahDibagikan: false,
+    halaman: 1,
+  });
+
+  return interaction.editReply(buatPesanLirik(token, 1));
 }
 
 function hapusPlayNextGuild(guildId) {
@@ -236,12 +636,26 @@ function buatPanelKontrol(player) {
       .setStyle(ButtonStyle.Danger)
   );
 
-  // Player utama cukup pakai Move Lagu
   const row2 = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId("btn_move")
       .setLabel("Move Lagu")
       .setEmoji("↕️")
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId("btn_jump")
+      .setLabel("Jump To")
+      .setEmoji("⏩")
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId("btn_lyrics")
+      .setLabel("Lirik")
+      .setEmoji("📝")
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId("btn_help")
+      .setLabel("Help")
+      .setEmoji("❓")
       .setStyle(ButtonStyle.Secondary)
   );
 
@@ -257,6 +671,43 @@ function buatTombolPlayUpcoming(token, disabled = false, label = "Play Upcoming"
       .setStyle(disabled ? ButtonStyle.Secondary : ButtonStyle.Success)
       .setDisabled(disabled)
   );
+}
+
+function buatEmbedHelp() {
+  return new EmbedBuilder()
+    .setColor(0x5865f2)
+    .setTitle("📖 Panduan & Daftar Command")
+    .setDescription(
+      "Masuk ke voice channel dulu untuk memutar atau mengatur musik. Mendukung judul lagu maupun link **YouTube**, **YT Music**, dan **Spotify** (track & playlist publik)."
+    )
+    .addFields(
+      {
+        name: "🎵 Slash Commands",
+        value: [
+          "`/play <lagu>` — Putar lagu/playlist dari judul atau link.",
+          "`/lyrics [tampilan] [judul] [latin]` — Lihat lirik lagu (bisa Private atau Public, otomatis ubah aksara Jepang/Korea/Mandarin ke huruf Latin).",
+          "`/pause` — Jeda atau lanjutkan lagu yang sedang diputar.",
+          "`/skip` — Lewati lagu yang sedang diputar ke lagu berikutnya.",
+          "`/jump <nomor>` — Lompat langsung ke urutan lagu tertentu di antrean.",
+          "`/move <dari> <ke>` — Pindahkan posisi satu lagu ke urutan lain di antrean.",
+          "`/shuffle` — Acak urutan seluruh lagu di antrean.",
+          "`/queue [halaman]` — Lihat daftar antrean beserta nomor urutannya.",
+          "`/stop` — Hentikan musik dan keluarkan bot dari voice channel.",
+          "`/help` — Tampilkan panduan ini.",
+        ].join("\n"),
+      },
+      {
+        name: "🎛️ Tombol Cepat",
+        value: [
+          "⏫ **Play Upcoming** — Muncul di balasan `/play` kalau lagu masuk di urutan #2 ke atas. Klik untuk langsung menaikkan lagu itu ke urutan **#1 berikutnya**.",
+          "📝 **Lirik** — Tampilkan lirik lagu yang lagi diputar secara Private, lengkap dengan tombol **Tampilkan di Chat** & **Aksara Asli / Latin**.",
+          "↕️ **Move Lagu** & ⏩ **Jump To** — Buka form cepat di panel utama untuk pindah urutan atau lompat ke nomor lagu (cek nomornya dulu lewat 📜 **Playlist**).",
+        ].join("\n"),
+      }
+    )
+    .setFooter({
+      text: "Auto-pause & keluar otomatis jika VC kosong 1 menit, atau idle 3 menit setelah antrean habis.",
+    });
 }
 
 function buatEmbedNowPlaying(player, track) {
@@ -411,7 +862,6 @@ async function tambahLagu(interaction, query) {
     const posisiAntrean = player.queue.tracks.length;
 
     if (sudahJalan && posisiAntrean > 1) {
-      // Simpan referensi lagu dan tampilkan tombol Play Upcoming langsung di pesan ini
       const token = interaction.id;
       daftarPlayNext.set(token, {
         guildId: interaction.guildId,
@@ -423,7 +873,6 @@ async function tambahLagu(interaction, query) {
         components: [buatTombolPlayUpcoming(token)],
       });
     } else if (sudahJalan) {
-      // Sudah otomatis di urutan #1 berikutnya, jadi tidak perlu tombol Play Upcoming
       await interaction.editReply(
         `✅ Masuk antrean (**#1 berikutnya**): **${track.info.title}** — *${track.info.author}*`
       );
@@ -477,6 +926,34 @@ async function pindahLagu(player, dari, ke) {
   };
 }
 
+async function lompatKeLagu(player, nomor) {
+  const total = player.queue.tracks.length;
+  if (total === 0) {
+    return { ok: false, pesan: "Antrean berikutnya masih kosong, nggak ada lagu buat dituju." };
+  }
+  if (!Number.isInteger(nomor) || nomor < 1 || nomor > total) {
+    return {
+      ok: false,
+      pesan: `Nomor urutan nggak valid. Pilih angka antara **1** sampai **${total}**.`,
+    };
+  }
+
+  const target = player.queue.tracks[nomor - 1];
+  if (nomor > 1) {
+    player.queue.tracks.splice(0, nomor - 1);
+    if (player.queue.utils?.save) {
+      await player.queue.utils.save();
+    }
+  }
+
+  await player.skip();
+
+  return {
+    ok: true,
+    pesan: `⏩ Melompat ke urutan **#${nomor}**: **${target.info.title}** — *${target.info.author}*`,
+  };
+}
+
 function hapusPesanTerakhir(guildId) {
   const oldMsg = pesanTerakhir.get(guildId);
   if (oldMsg) {
@@ -503,6 +980,7 @@ client.lavalink.on("trackStart", async (player, track) => {
   batalTimerIdle(player.guildId);
   hapusPlayNextTrack(player.guildId, track);
   hapusPesanTerakhir(player.guildId);
+  setStatusLagu(track, false);
 
   const newMsg = await channel
     .send({
@@ -520,6 +998,7 @@ client.lavalink.on("queueEnd", (player) => {
   hapusPlayNextGuild(player.guildId);
   hapusPesanTerakhir(player.guildId);
   mulaiTimerIdle(player);
+  resetStatusJikaSepi(player.guildId);
 });
 
 client.lavalink.on("playerDestroy", (player) => {
@@ -527,15 +1006,25 @@ client.lavalink.on("playerDestroy", (player) => {
   batalTimerIdle(player.guildId);
   hapusPlayNextGuild(player.guildId);
   hapusPesanTerakhir(player.guildId);
+  resetStatusJikaSepi(player.guildId);
 });
 
 client.lavalink.on("trackError", (player, track, payload) => {
   console.error("Gagal memutar lagu:", track?.info?.title, payload);
+
+  const channel = client.channels.cache.get(player.textChannelId);
+  if (channel && track?.info?.title) {
+    channel
+      .send(`⚠️ Gagal memutar **${track.info.title}** (video dibatasi region/tidak tersedia), otomatis dilewati.`)
+      .then((msg) => setTimeout(() => msg.delete().catch(() => {}), 10000))
+      .catch(() => {});
+  }
 });
 
 // --- Event Discord Ready ---
 client.once(Events.ClientReady, async (readyClient) => {
   console.log(`Bot online sebagai ${readyClient.user.tag}!`);
+  setStatusIdle();
 
   await client.lavalink.init({
     id: readyClient.user.id,
@@ -545,7 +1034,7 @@ client.once(Events.ClientReady, async (readyClient) => {
   for (const guild of readyClient.guilds.cache.values()) {
     await guild.commands.set(commands);
   }
-  console.log("Semua slash command & tombol kontrol siap dipakai!");
+  console.log("Bot siap dipakai!");
 });
 
 // --- Handler Slash Commands, Tombol, dan Modal ---
@@ -554,6 +1043,35 @@ client.on(Events.InteractionCreate, async (interaction) => {
     // 1. SLASH COMMANDS
     if (interaction.isChatInputCommand()) {
       const { commandName } = interaction;
+
+      if (commandName === "help") {
+        return interaction.reply({
+          embeds: [buatEmbedHelp()],
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+
+      if (commandName === "lyrics") {
+        const tampilan = interaction.options.getString("tampilan") || "private";
+        const judulManual = interaction.options.getString("judul");
+        const pakeLatin = interaction.options.getBoolean("latin") ?? true;
+        const player = client.lavalink.getPlayer(interaction.guildId);
+
+        if (!judulManual && (!player || !player.queue.current)) {
+          return interaction.reply({
+            content:
+              "Lagi nggak ada lagu yang diputar. Kamu tetap bisa cari manual pakai `/lyrics judul:<nama lagu>`.",
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+
+        return await prosesTampilkanLirik(interaction, {
+          track: player?.queue?.current || null,
+          judulManual,
+          isPublic: tampilan === "public",
+          pakeLatin,
+        });
+      }
 
       if (commandName === "play") {
         const query = interaction.options.getString("lagu");
@@ -592,6 +1110,15 @@ client.on(Events.InteractionCreate, async (interaction) => {
         });
       }
 
+      if (commandName === "jump") {
+        const nomor = interaction.options.getInteger("nomor");
+        const hasil = await lompatKeLagu(player, nomor);
+        return interaction.reply({
+          content: hasil.pesan,
+          flags: hasil.ok ? undefined : MessageFlags.Ephemeral,
+        });
+      }
+
       if (commandName === "move") {
         const dari = interaction.options.getInteger("dari");
         const ke = interaction.options.getInteger("ke");
@@ -609,6 +1136,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await player.pause();
         }
         updatePanelAktif(player);
+        setStatusLagu(player.queue.current, player.paused);
         return interaction.reply(
           player.paused ? "⏸️ Lagu dijeda." : "▶️ Lagu dilanjutkan."
         );
@@ -619,6 +1147,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await player.stopPlaying();
           hapusPesanTerakhir(player.guildId);
           mulaiTimerIdle(player);
+          resetStatusJikaSepi(player.guildId);
           return interaction.reply("⏭️ Lagu dilewati. Antrean udah kosong.");
         }
         await player.skip();
@@ -647,7 +1176,94 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
     // 2. TOMBOL INTERAKTIF (BUTTONS)
     if (interaction.isButton()) {
+      // Tombol Help (siapa saja boleh lihat kapan pun)
+      if (interaction.customId === "btn_help") {
+        return interaction.reply({
+          embeds: [buatEmbedHelp()],
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+
+      // Navigasi halaman lirik
+      if (interaction.customId.startsWith("lyrics_page_")) {
+        const sisa = interaction.customId.replace("lyrics_page_", "");
+        const lastUnderscore = sisa.lastIndexOf("_");
+        const token = sisa.slice(0, lastUnderscore);
+        const targetHalaman = parseInt(sisa.slice(lastUnderscore + 1), 10);
+
+        const payload = buatPesanLirik(token, targetHalaman);
+        if (!payload) {
+          return interaction.update({
+            content: "Sesi lirik sudah kedaluwarsa. Jalankan `/lyrics` lagi ya.",
+            components: [],
+          });
+        }
+        return interaction.update(payload);
+      }
+
+      // Toggle Aksara Latin <-> Aksara Asli
+      if (interaction.customId.startsWith("lyrics_toggle_")) {
+        const token = interaction.customId.replace("lyrics_toggle_", "");
+        const data = cacheLirik.get(token);
+        if (!data) {
+          return interaction.update({
+            content: "Sesi lirik sudah kedaluwarsa. Jalankan `/lyrics` lagi ya.",
+            components: [],
+          });
+        }
+        data.modeLatin = !data.modeLatin;
+        return interaction.update(buatPesanLirik(token, data.halaman));
+      }
+
+      // Bagikan lirik private ke chat publik
+      if (interaction.customId.startsWith("lyrics_share_")) {
+        const token = interaction.customId.replace("lyrics_share_", "");
+        const data = cacheLirik.get(token);
+        if (!data) {
+          return interaction.update({
+            content: "Sesi lirik sudah kedaluwarsa. Jalankan `/lyrics` lagi ya.",
+            components: [],
+          });
+        }
+
+        const pubToken = `pub${interaction.id}`;
+        simpanCacheLirik(pubToken, {
+          ...data,
+          isPublic: true,
+          sudahDibagikan: false,
+        });
+
+        data.sudahDibagikan = true;
+        await interaction.update(buatPesanLirik(token, data.halaman));
+
+        const payloadPublik = buatPesanLirik(pubToken, data.halaman);
+        if (interaction.channel) {
+          await interaction.channel
+            .send({
+              content: `📝 Lirik dibagikan oleh <@${interaction.user.id}>:`,
+              ...payloadPublik,
+            })
+            .catch(() => {});
+        }
+        return;
+      }
+
       const player = client.lavalink.getPlayer(interaction.guildId);
+
+      // Tombol Lirik di panel utama (tampil Private dulu + ada opsi bagikan ke chat)
+      if (interaction.customId === "btn_lyrics") {
+        if (!player || !player.queue.current) {
+          return interaction.reply({
+            content: "Lagi nggak ada lagu yang diputar.",
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+        return await prosesTampilkanLirik(interaction, {
+          track: player.queue.current,
+          isPublic: false,
+          pakeLatin: true,
+        });
+      }
 
       // Navigasi halaman antrean (Prev / Next)
       if (interaction.customId.startsWith("queue_page_")) {
@@ -710,7 +1326,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
           });
         }
 
-        // Cari posisi persis lagu tersebut di antrean
         let idx = player.queue.tracks.indexOf(data.track);
         if (idx === -1) {
           for (let i = player.queue.tracks.length - 1; i >= 0; i--) {
@@ -764,6 +1379,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         } else {
           await player.pause();
         }
+        setStatusLagu(player.queue.current, player.paused);
         return interaction.update({
           components: buatPanelKontrol(player),
         });
@@ -774,6 +1390,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await player.stopPlaying();
           hapusPesanTerakhir(player.guildId);
           mulaiTimerIdle(player);
+          resetStatusJikaSepi(player.guildId);
           return interaction.reply({
             content: `⏭️ <@${interaction.user.id}> melewati lagu. Antrean kosong.`,
           });
@@ -803,6 +1420,30 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return interaction.reply({
           content: `⏹️ <@${interaction.user.id}> menghentikan musik.`,
         });
+      }
+
+      // Buka pop-up form untuk Jump To
+      if (interaction.customId === "btn_jump") {
+        if (player.queue.tracks.length === 0) {
+          return interaction.reply({
+            content: "Antrean berikutnya masih kosong, nggak ada lagu buat dituju.",
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+
+        const modal = new ModalBuilder()
+          .setCustomId("modal_jump")
+          .setTitle("Lompat ke Lagu");
+
+        const inputTujuan = new TextInputBuilder()
+          .setCustomId("input_tujuan")
+          .setLabel(`Nomor urutan tujuan (1 - ${player.queue.tracks.length})`)
+          .setPlaceholder("Contoh: 3")
+          .setStyle(TextInputStyle.Short)
+          .setRequired(true);
+
+        modal.addComponents(new ActionRowBuilder().addComponents(inputTujuan));
+        return interaction.showModal(modal);
       }
 
       // Buka pop-up form untuk Move Lagu
@@ -842,6 +1483,31 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
     // 3. HASIL POP-UP FORM (MODALS)
     if (interaction.isModalSubmit()) {
+      if (interaction.customId === "modal_jump") {
+        const player = client.lavalink.getPlayer(interaction.guildId);
+        if (!player || !player.queue.current) {
+          return interaction.reply({
+            content: "Pemutar musik udah nggak aktif.",
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+
+        const errorVoice = cekVoiceChannelSama(interaction, player);
+        if (errorVoice) {
+          return interaction.reply({
+            content: errorVoice,
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+
+        const nomor = parseInt(interaction.fields.getTextInputValue("input_tujuan"), 10);
+        const hasil = await lompatKeLagu(player, nomor);
+        return interaction.reply({
+          content: hasil.ok ? `<@${interaction.user.id}> ${hasil.pesan}` : hasil.pesan,
+          flags: hasil.ok ? undefined : MessageFlags.Ephemeral,
+        });
+      }
+
       if (interaction.customId === "modal_move") {
         const player = client.lavalink.getPlayer(interaction.guildId);
         if (!player || !player.queue.current) {
@@ -921,6 +1587,7 @@ client.on(Events.VoiceStateUpdate, async (oldState, newState) => {
     if (player.playing && !player.paused) {
       await player.pause().catch(() => {});
       updatePanelAktif(player);
+      setStatusLagu(player.queue.current, true);
       autoPaused = true;
     }
 
@@ -950,6 +1617,7 @@ client.on(Events.VoiceStateUpdate, async (oldState, newState) => {
     if (data?.autoPaused && player.paused) {
       await player.resume().catch(() => {});
       updatePanelAktif(player);
+      setStatusLagu(player.queue.current, false);
     }
   }
 });
