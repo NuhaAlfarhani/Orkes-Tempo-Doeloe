@@ -32,6 +32,9 @@ const nodes = [
     port: Number(process.env.LAVALINK_PORT) || 2333,
     authorization: process.env.LAVALINK_PASSWORD || "youshallnotpass",
     secure: process.env.LAVALINK_SECURE === "true",
+    requestSignalTimeoutMS: 15_000,
+    retryAmount: 100,
+    retryDelay: 30_000,
   },
 ];
 
@@ -43,6 +46,9 @@ if (process.env.LAVALINK_HOST_2) {
     port: Number(process.env.LAVALINK_PORT_2) || 443,
     authorization: process.env.LAVALINK_PASSWORD_2 || "youshallnotpass",
     secure: process.env.LAVALINK_SECURE_2 === "true",
+    requestSignalTimeoutMS: 15_000,
+    retryAmount: 100,
+    retryDelay: 30_000,
   });
 }
 
@@ -605,6 +611,13 @@ async function tanganiShutdown(sinyal) {
 
 process.on("SIGINT", () => tanganiShutdown("SIGINT"));
 process.on("SIGTERM", () => tanganiShutdown("SIGTERM"));
+process.on("unhandledRejection", (reason) => {
+  console.error("Unhandled Rejection:", reason);
+});
+
+process.on("uncaughtException", (err) => {
+  console.error("Uncaught Exception:", err);
+});
 
 // Backup snapshot berkala tiap 15 detik selama ada lagu yang jalan
 setInterval(simpanSesiOtomatis, 15000).unref();
