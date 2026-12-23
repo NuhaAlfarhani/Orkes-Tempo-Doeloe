@@ -91,6 +91,7 @@ const timerKosong = new Map(); // guildId -> { timeout, autoPaused }
 const timerIdle = new Map();   // guildId -> timeout
 
 let sedangShutdown = false;
+let sedangPulih = false;
 let sudahPulihkanSesi = false;
 
 function batalTimerKosong(guildId) {
@@ -703,7 +704,7 @@ function tulisFileSesi(dataSesi) {
 }
 
 function simpanSesiOtomatis() {
-  if (sedangShutdown) return;
+  if (sedangShutdown || sedangPulih) return;
   const dataSesi = kumpulkanDataSesiAktif();
   tulisFileSesi(dataSesi);
 }
@@ -763,118 +764,140 @@ async function bangunUlangDaftarTrack(node, daftarItem) {
 }
 
 async function pulihkanSesi(node) {
-  if (sudahPulihkanSesi) return;
-  sudahPulihkanSesi = true;
+  if (sudahPulihkanSesi || sedangPulih) return;
+  if (!fs.existsSync(FILE_SESI)) {
+    sudahPulihkanSesi = true;
+    return;
+  }
 
-  if (!fs.existsSync(FILE_SESI)) return;
-
+  sedangPulih = true;
   let dataSesi;
   try {
     dataSesi = JSON.parse(fs.readFileSync(FILE_SESI, "utf8"));
   } catch (err) {
     console.error("Gagal membaca session.json:", err.message);
-    return;
-  } finally {
     try {
       fs.unlinkSync(FILE_SESI);
     } catch {}
+    sudahPulihkanSesi = true;
+    sedangPulih = false;
+    return;
   }
 
-  for (const sesi of Object.values(dataSesi)) {
-    try {
-      if (!sesi?.savedAt || Date.now() - sesi.savedAt > BATAS_UMUR_SESI_MS) {
-        continue;
-      }
-
-      const guild =
-        client.guilds.cache.get(sesi.guildId) ||
-        (await client.guilds.fetch(sesi.guildId).catch(() => null));
-      if (!guild) continue;
-
-      const voiceChannel =
-        guild.channels.cache.get(sesi.voiceChannelId) ||
-        (await guild.channels.fetch(sesi.voiceChannelId).catch(() => null));
-      const textChannel =
-        guild.channels.cache.get(sesi.textChannelId) ||
-        (await guild.channels.fetch(sesi.textChannelId).catch(() => null));
-
-      const updateNotif = async (pesanBaru) => {
-        if (!textChannel) return;
-        let msg = null;
-        if (sesi.notifMessageId) {
-          msg = await textChannel.messages
-            .fetch(sesi.notifMessageId)
-            .then((m) => m.edit(pesanBaru))
-            .catch(() => null);
+  const sisaSesi = {};
+  try {
+    for (const [guildId, sesi] of Object.entries(dataSesi)) {
+      try {
+        if (!sesi?.savedAt || Date.now() - sesi.savedAt > BATAS_UMUR_SESI_MS) {
+          continue;
         }
-        if (!msg) {
-          msg = await textChannel.send(pesanBaru).catch(() => null);
-        }
-        if (msg) {
-          setTimeout(() => msg.delete().catch(() => {}), 10000);
-        }
-      };
 
-      const jumlahMember = voiceChannel
-        ? voiceChannel.members.filter((m) => !m.user.bot).size
-        : 0;
-      if (!voiceChannel || jumlahMember === 0) {
-        await setStatusVoiceChannel(sesi.voiceChannelId, "");
+        const guild =
+          client.guilds.cache.get(sesi.guildId) ||
+          (await client.guilds.fetch(sesi.guildId).catch(() => null));
+        if (!guild) continue;
+
+        const voiceChannel =
+          guild.channels.cache.get(sesi.voiceChannelId) ||
+          (await guild.channels.fetch(sesi.voiceChannelId).catch(() => null));
+        const textChannel =
+          guild.channels.cache.get(sesi.textChannelId) ||
+          (await guild.channels.fetch(sesi.textChannelId).catch(() => null));
+
+        const updateNotif = async (pesanBaru) => {
+          if (!textChannel) return;
+          let msg = null;
+          if (sesi.notifMessageId) {
+            msg = await textChannel.messages
+              .fetch(sesi.notifMessageId)
+              .then((m) => m.edit(pesanBaru))
+              .catch(() => null);
+          }
+          if (!msg) {
+            msg = await textChannel.send(pesanBaru).catch(() => null);
+          }
+          if (msg) {
+            setTimeout(() => msg.delete().catch(() => {}), 10000);
+          }
+        };
+
+        const jumlahMember = voiceChannel
+          ? voiceChannel.members.filter((m) => !m.user.bot).size
+          : 0;
+        if (!voiceChannel || jumlahMember === 0) {
+          await setStatusVoiceChannel(sesi.voiceChannelId, "");
+          await updateNotif(
+            "✅ Bot udah selesai update, tapi voice channel-nya udah kosong jadi pemutaran dibatalin."
+          );
+          continue;
+        }
+
+        const [daftarRiwayat, daftarAktifDanAntrean] = await Promise.all([
+          bangunUlangDaftarTrack(node, sesi.history || []),
+          bangunUlangDaftarTrack(node, [sesi.current, ...(sesi.tracks || [])].filter(Boolean)),
+        ]);
+
+        if (!daftarAktifDanAntrean.length) {
+          throw new Error("Track gagal di-decode dari node ini");
+        }
+
+        const [laguUtama, ...sisaAntrean] = daftarAktifDanAntrean;
+        riwayatSesi.set(sesi.guildId, daftarRiwayat);
+
+        const player = client.lavalink.createPlayer({
+          guildId: sesi.guildId,
+          voiceChannelId: sesi.voiceChannelId,
+          textChannelId: sesi.textChannelId,
+          node: node.id,
+          selfDeaf: true,
+          volume: sesi.volume ?? 100,
+        });
+
+        if (!player.connected) await player.connect();
+
+        if (sisaAntrean.length > 0) {
+          await player.queue.add(sisaAntrean);
+        }
+
+        const playOptions = {
+          clientTrack: laguUtama,
+          paused: Boolean(sesi.paused),
+        };
+        if (!laguUtama.info?.isStream && sesi.position > 0) {
+          playOptions.position = sesi.position;
+        }
+
+        skipPushRiwayat.add(sesi.guildId);
+        await player.play(playOptions);
+
+        if (sesi.paused) {
+          updatePanelAktif(player);
+          setStatusLagu(laguUtama, true);
+          updateStatusVoice(player, laguUtama, true);
+        }
+
+        const totalSesi = daftarRiwayat.length + 1 + sisaAntrean.length;
         await updateNotif(
-          "✅ Bot udah selesai update, tapi voice channel-nya udah kosong jadi pemutaran dibatalin."
+          `✅ Update beres! Melanjutkan **${laguUtama.info.title}** di menit \`${formatDurasi({ info: { duration: sesi.position, isStream: laguUtama.info?.isStream } })}\` (Total **${totalSesi}** lagu di sesi ini).`
         );
-        continue;
+      } catch (err) {
+        skipPushRiwayat.delete(sesi?.guildId || guildId);
+        console.error(`Gagal memulihkan sesi guild ${sesi?.guildId || guildId} via ${node.id}:`, err);
+        sisaSesi[guildId] = sesi;
       }
-
-      const [daftarRiwayat, daftarAktifDanAntrean] = await Promise.all([
-        bangunUlangDaftarTrack(node, sesi.history || []),
-        bangunUlangDaftarTrack(node, [sesi.current, ...(sesi.tracks || [])].filter(Boolean)),
-      ]);
-
-      if (!daftarAktifDanAntrean.length) continue;
-
-      const [laguUtama, ...sisaAntrean] = daftarAktifDanAntrean;
-      riwayatSesi.set(sesi.guildId, daftarRiwayat);
-
-      const player = client.lavalink.createPlayer({
-        guildId: sesi.guildId,
-        voiceChannelId: sesi.voiceChannelId,
-        textChannelId: sesi.textChannelId,
-        selfDeaf: true,
-        volume: sesi.volume ?? 100,
-      });
-
-      if (!player.connected) await player.connect();
-
-      if (sisaAntrean.length > 0) {
-        await player.queue.add(sisaAntrean);
-      }
-
-      const playOptions = {
-        clientTrack: laguUtama,
-        paused: Boolean(sesi.paused),
-      };
-      if (!laguUtama.info?.isStream && sesi.position > 0) {
-        playOptions.position = sesi.position;
-      }
-
-      skipPushRiwayat.add(sesi.guildId);
-      await player.play(playOptions);
-
-      if (sesi.paused) {
-        updatePanelAktif(player);
-        setStatusLagu(laguUtama, true);
-        updateStatusVoice(player, laguUtama, true);
-      }
-
-      const totalSesi = daftarRiwayat.length + 1 + sisaAntrean.length;
-      await updateNotif(
-        `✅ Update beres! Melanjutkan **${laguUtama.info.title}** di menit \`${formatDurasi({ info: { duration: sesi.position, isStream: laguUtama.info?.isStream } })}\` (Total **${totalSesi}** lagu di sesi ini).`
-      );
-    } catch (err) {
-      skipPushRiwayat.delete(sesi?.guildId);
-      console.error(`Gagal memulihkan sesi guild ${sesi?.guildId}:`, err);
     }
+
+    if (Object.keys(sisaSesi).length > 0) {
+      tulisFileSesi(sisaSesi);
+      sudahPulihkanSesi = false;
+    } else {
+      sudahPulihkanSesi = true;
+      sedangPulih = false;
+      simpanSesiOtomatis();
+      return;
+    }
+  } finally {
+    sedangPulih = false;
   }
 }
 
@@ -890,7 +913,7 @@ async function tanganiShutdown(sinyal) {
   const daftarGuild = Object.keys(dataSesi);
 
   if (daftarGuild.length === 0) {
-    tulisFileSesi({});
+    // Jangan hapus session.json lama, siapa tau restart sebelumnya belum kelar recovery
     client.destroy();
     process.exit(0);
   }
@@ -901,28 +924,31 @@ async function tanganiShutdown(sinyal) {
     const player = client.lavalink.getPlayer(guildId);
     if (!player) return;
 
-    if (player.playing && !player.paused) {
-      await player.pause().catch(() => {});
-    }
-
     const oldMsg = pesanTerakhir.get(guildId);
-    if (oldMsg) {
-      await oldMsg.delete().catch(() => {});
-      pesanTerakhir.delete(guildId);
-    }
-
+    pesanTerakhir.delete(guildId);
     const textChannel = client.channels.cache.get(player.textChannelId);
-    if (textChannel) {
-      const notifMsg = await textChannel
-        .send(
-          "⏳ Tunggu bentar yak, bot lagi update. Bentar kok, sumpah! *(Playlist sesi & posisi detik lagu udah diamanin)*"
-        )
-        .catch(() => null);
 
-      if (notifMsg) {
-        dataSesi[guildId].notifMessageId = notifMsg.id;
-      }
-    }
+    const tugasNotif = textChannel
+      ? textChannel
+          .send(
+            "⏳ Tunggu bentar yak, bot lagi update. Bentar kok, sumpah! *(Playlist sesi & posisi detik lagu udah diamanin)*"
+          )
+          .then((notifMsg) => {
+            if (notifMsg) dataSesi[guildId].notifMessageId = notifMsg.id;
+          })
+          .catch(() => {})
+      : Promise.resolve();
+
+    const tugasHapusPanel = oldMsg
+      ? oldMsg.delete().catch(() => {})
+      : Promise.resolve();
+
+    const tugasPause =
+      player.playing && !player.paused
+        ? player.pause().catch(() => {})
+        : Promise.resolve();
+
+    return Promise.allSettled([tugasNotif, tugasHapusPanel, tugasPause]);
   });
 
   await Promise.race([
