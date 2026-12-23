@@ -77,9 +77,9 @@ const cacheLirik = new Map();
 const voiceChannelTerakhir = new Map();
 
 // Menyimpan seluruh lagu yang sudah diputar pada sesi aktif (urutan kronologis: terlama -> terbaru)
-const riwayatSesi = new Map();       // guildId -> Track[]
+const riwayatSesi = new Map();        // guildId -> Track[]
 const trackAktifTerakhir = new Map(); // guildId -> Track
-const skipPushRiwayat = new Set();    // guildId (penanda saat navigasi manual Prev / Jump)
+const skipPushRiwayat = new Set();    // guildId (penanda saat navigasi manual Prev / Jump / Reshuffle)
 
 const WAKTU_VC_KOSONG_MS = 60 * 1000;        // 1 menit
 const WAKTU_IDLE_MS = 3 * 60 * 1000;         // 3 menit
@@ -164,6 +164,15 @@ function dapatkanDaftarSesi(player) {
   return { riwayat, current, upcoming, semua, idxAktif };
 }
 
+function acakArray(arr) {
+  const hasil = [...arr];
+  for (let i = hasil.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [hasil[i], hasil[j]] = [hasil[j], hasil[i]];
+  }
+  return hasil;
+}
+
 // --- Daftar Slash Commands ---
 const commands = [
   new SlashCommandBuilder()
@@ -238,7 +247,13 @@ const commands = [
     .setDescription("Lewati lagu yang sedang diputar"),
   new SlashCommandBuilder()
     .setName("shuffle")
-    .setDescription("Acak urutan antrean lagu berikutnya"),
+    .setDescription("Acak antrean berikutnya (otomatis acak ulang sesi kalau antrean habis)")
+    .addBooleanOption((opt) =>
+      opt
+        .setName("semua")
+        .setDescription("Paksa acak ulang seluruh lagu di sesi ini termasuk yang sudah diputar")
+        .setRequired(false)
+    ),
   new SlashCommandBuilder()
     .setName("queue")
     .setDescription("Lihat seluruh playlist lagu yang ditambahkan di sesi ini")
@@ -1136,6 +1151,16 @@ function buatTombolPlayUpcoming(token, disabled = false, label = "Play Upcoming"
   );
 }
 
+function buatTombolAcakSemua() {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId("btn_shuffle_all")
+      .setLabel("Acak Ulang Semua Sesi")
+      .setEmoji("🔁")
+      .setStyle(ButtonStyle.Primary)
+  );
+}
+
 function buatEmbedHelp() {
   return new EmbedBuilder()
     .setColor(0x5865f2)
@@ -1153,7 +1178,7 @@ function buatEmbedHelp() {
           "`/skip` — Lewati lagu yang sedang diputar ke lagu berikutnya.",
           "`/jump <nomor>` — Lompat ke nomor lagu mana saja di playlist sesi (termasuk lagu yang sudah diputar).",
           "`/move <dari> <ke>` — Pindahkan posisi satu lagu ke urutan lain di playlist sesi.",
-          "`/shuffle` — Acak urutan antrean lagu berikutnya.",
+          "`/shuffle [semua]` — Acak antrean berikutnya (otomatis acak ulang seluruh sesi kalau playlist sudah habis, atau isi `semua: True`).",
           "`/queue [halaman]` — Lihat seluruh playlist sesi (riwayat, sedang diputar, dan antrean).",
           "`/lyrics [tampilan] [judul] [latin]` — Lihat lirik lagu (Private/Public, otomatis huruf Latin).",
           "`/status` — Cek ping bot, status server Lavalink, uptime, dan RAM.",
@@ -1243,7 +1268,7 @@ function buatHalamanQueue(player, halamanDiminta = null) {
 
   const headerAktif = current
     ? `🎵 **Sedang Diputar (#${idxAktif + 1}):** ${potongTeks(current.info.title, 65)} — *${potongTeks(current.info.author, 28)}* \`[${formatDurasi(current)}]\``
-    : "💤 **Sedang Diputar:** *Antrean selesai (pakai `/previous` atau `/jump` untuk putar ulang).*";
+    : "💤 **Sedang Diputar:** *Antrean selesai (pakai `/previous`, `/jump`, atau `/shuffle` untuk putar ulang).*";
 
   const daftarLagu = potongan.length
     ? potongan
@@ -1408,6 +1433,105 @@ async function putarLaguSebelumnya(player) {
   return {
     ok: true,
     pesan: `⏮️ Memutar lagu sebelumnya: **${laguSebelumnya.info.title}** — *${laguSebelumnya.info.author}*`,
+  };
+}
+
+async function acakPlaylistSesi(player, paksaSemua = false) {
+  const { riwayat, current, upcoming, semua } = dapatkanDaftarSesi(player);
+
+  if (semua.length < 2) {
+    return {
+      status: "error",
+      pesan: "Minimal harus ada 2 lagu di playlist sesi buat di-shuffle.",
+    };
+  }
+
+  // Kondisi 1: Playlist sudah habis total -> langsung acak semua & putar ulang
+  if (!current) {
+    const semuaTrack = [...riwayat, ...upcoming];
+    const acak = acakArray(semuaTrack);
+    const [laguPertama, ...sisa] = acak;
+
+    const riwayatLama = [...riwayat];
+    const antreanLama = [...upcoming];
+
+    riwayatSesi.set(player.guildId, []);
+    player.queue.tracks.splice(0, player.queue.tracks.length, ...sisa);
+    if (player.queue.utils?.save) {
+      await player.queue.utils.save();
+    }
+
+    skipPushRiwayat.add(player.guildId);
+    try {
+      await player.play({ clientTrack: laguPertama, paused: false });
+    } catch (err) {
+      skipPushRiwayat.delete(player.guildId);
+      riwayatSesi.set(player.guildId, riwayatLama);
+      player.queue.tracks.splice(0, player.queue.tracks.length, ...antreanLama);
+      if (player.queue.utils?.save) {
+        await player.queue.utils.save();
+      }
+      throw err;
+    }
+
+    return {
+      status: "ok",
+      pesan: `🔀 Playlist sesi sebelumnya udah selesai — mengacak ulang seluruh **${acak.length}** lagu dan mulai dari **${laguPertama.info.title}**!`,
+      pesanAksi: `mengacak ulang seluruh **${acak.length}** lagu sesi ini dan mulai dari **${laguPertama.info.title}**!`,
+    };
+  }
+
+  // Kondisi 2: Tengah playlist & tidak memaksa acak semua -> acak antrean berikutnya saja
+  if (upcoming.length >= 2 && !paksaSemua) {
+    await player.queue.shuffle();
+    updatePanelAktif(player);
+    simpanSesiOtomatis();
+
+    return {
+      status: "ok",
+      pesan: `🔀 Berhasil mengacak **${player.queue.tracks.length}** lagu di antrean berikutnya!`,
+      pesanAksi: `mengacak **${player.queue.tracks.length}** lagu di antrean berikutnya!`,
+    };
+  }
+
+  // Belum ada riwayat dan sisa antrean kurang dari 2 -> belum ada yang bisa diacak
+  if (riwayat.length === 0 && upcoming.length < 2) {
+    return {
+      status: "error",
+      pesan: "Minimal butuh 2 lagu di antrean berikutnya buat di-shuffle.",
+    };
+  }
+
+  // Kondisi 3A: Paksa acak ulang seluruh sesi (lagu sekarang tetap lanjut jadi #1)
+  if (paksaSemua) {
+    const pool = [...riwayat, ...upcoming];
+    const acak = acakArray(pool);
+
+    riwayatSesi.set(player.guildId, []);
+    player.queue.tracks.splice(0, player.queue.tracks.length, ...acak);
+    if (player.queue.utils?.save) {
+      await player.queue.utils.save();
+    }
+
+    updatePanelAktif(player);
+    simpanSesiOtomatis();
+
+    return {
+      status: "ok",
+      pesan: `🔀 Mengacak ulang seluruh **${acak.length}** lagu lain di sesi ini (lagu sekarang tetap lanjut sebagai **#1**)!`,
+      pesanAksi: `mengacak ulang seluruh **${acak.length}** lagu lain di sesi ini (lagu sekarang jadi **#1**)!`,
+    };
+  }
+
+  // Kondisi 3B: Sedang di 1-2 lagu terakhir -> tawarkan tombol acak ulang semua sesi
+  const infoSisa =
+    upcoming.length === 0
+      ? "Ini sudah lagu terakhir di antrean"
+      : "Sisa antrean berikutnya tinggal **1** lagu";
+
+  return {
+    status: "tawar_semua",
+    pesan: `${infoSisa}, jadi belum ada antrean baru yang bisa diacak.\nMau acak ulang seluruh **${riwayat.length + upcoming.length}** lagu lain di sesi ini? *(Lagu yang lagi jalan tetap lanjut)*`,
   };
 }
 
@@ -1603,7 +1727,6 @@ client.lavalink.on("playerDestroy", (player) => {
 client.lavalink.on("trackError", (player, track, payload) => {
   console.error("Gagal memutar lagu:", track?.info?.title, payload);
 
-  // Jangan masukkan lagu yang gagal putar ke riwayat sesi
   if (trackAktifTerakhir.get(player.guildId) === track) {
     trackAktifTerakhir.delete(player.guildId);
   }
@@ -1700,7 +1823,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return interaction.reply(buatHalamanQueue(player, halaman));
       }
 
-      const butuhLaguAktif = !["stop", "previous", "jump", "move"].includes(commandName);
+      const butuhLaguAktif = !["stop", "previous", "jump", "move", "shuffle"].includes(commandName);
       if (!player || (butuhLaguAktif && !player.queue.current)) {
         return interaction.reply({
           content:
@@ -1770,25 +1893,30 @@ client.on(Events.InteractionCreate, async (interaction) => {
           resetStatusJikaSepi(player.guildId);
           updateStatusVoice(player, null);
           simpanSesiOtomatis();
-          return interaction.reply("⏭️ Lagu dilewati. Antrean berikutnya udah kosong (pakai `/previous` atau `/jump` buat putar ulang).");
+          return interaction.reply(
+            "⏭️ Lagu dilewati. Antrean berikutnya udah kosong (pakai `/previous`, `/jump`, atau `/shuffle` buat putar ulang)."
+          );
         }
         await player.skip();
         return interaction.reply("⏭️ Lagu dilewati!");
       }
 
       if (commandName === "shuffle") {
-        if (player.queue.tracks.length < 2) {
+        const paksaSemua = interaction.options.getBoolean("semua") ?? false;
+        const hasil = await acakPlaylistSesi(player, paksaSemua);
+
+        if (hasil.status === "tawar_semua") {
           return interaction.reply({
-            content: "Minimal butuh 2 lagu di antrean berikutnya buat di-shuffle.",
+            content: hasil.pesan,
+            components: [buatTombolAcakSemua()],
             flags: MessageFlags.Ephemeral,
           });
         }
-        await player.queue.shuffle();
-        updatePanelAktif(player);
-        simpanSesiOtomatis();
-        return interaction.reply(
-          `🔀 Berhasil mengacak **${player.queue.tracks.length}** lagu di antrean berikutnya!`
-        );
+
+        return interaction.reply({
+          content: hasil.pesan,
+          flags: hasil.status === "ok" ? undefined : MessageFlags.Ephemeral,
+        });
       }
 
       if (commandName === "stop") {
@@ -2029,7 +2157,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
           updateStatusVoice(player, null);
           simpanSesiOtomatis();
           return interaction.reply({
-            content: `⏭️ <@${interaction.user.id}> melewati lagu. Antrean berikutnya kosong (pakai \`/previous\` atau \`/jump\` buat putar ulang).`,
+            content: `⏭️ <@${interaction.user.id}> melewati lagu. Antrean berikutnya kosong (pakai \`/previous\`, \`/jump\`, atau \`/shuffle\` buat putar ulang).`,
           });
         }
         await player.skip();
@@ -2039,18 +2167,49 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
 
       if (interaction.customId === "btn_shuffle") {
-        if (player.queue.tracks.length < 2) {
+        const hasil = await acakPlaylistSesi(player, false);
+
+        if (hasil.status === "tawar_semua") {
           return interaction.reply({
-            content: "Minimal butuh 2 lagu di antrean berikutnya buat di-shuffle.",
+            content: hasil.pesan,
+            components: [buatTombolAcakSemua()],
             flags: MessageFlags.Ephemeral,
           });
         }
-        await player.queue.shuffle();
-        updatePanelAktif(player);
-        simpanSesiOtomatis();
+
+        if (hasil.status !== "ok") {
+          return interaction.reply({
+            content: hasil.pesan,
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+
         return interaction.reply({
-          content: `🔀 <@${interaction.user.id}> mengacak **${player.queue.tracks.length}** lagu di antrean berikutnya!`,
+          content: `🔀 <@${interaction.user.id}> ${hasil.pesanAksi}`,
         });
+      }
+
+      // Konfirmasi tombol "Acak Ulang Semua Sesi"
+      if (interaction.customId === "btn_shuffle_all") {
+        const hasil = await acakPlaylistSesi(player, true);
+        if (hasil.status !== "ok") {
+          return interaction.update({
+            content: hasil.pesan,
+            components: [],
+          });
+        }
+
+        await interaction.update({
+          content: "✅ Beres! Seluruh lagu di sesi ini udah diacak ulang.",
+          components: [],
+        });
+
+        if (interaction.channel) {
+          await interaction.channel
+            .send(`🔀 <@${interaction.user.id}> ${hasil.pesanAksi}`)
+            .catch(() => {});
+        }
+        return;
       }
 
       if (interaction.customId === "btn_stop") {
