@@ -71,11 +71,13 @@ client.lavalink = new LavalinkManager({
 const FILE_SESI = path.join(__dirname, "session.json");
 const FILE_LOG_SKIP = path.join(__dirname, "skipped_tracks.txt");
 const BATAS_UMUR_SESI_MS = 5 * 60 * 1000; // Sesi dianggap basi kalau bot mati > 5 menit
+const BATAS_PING_TINGGI_MS = Number(process.env.LAVALINK_MAX_PING_MS) || 250; // Batas ping auto-pilih
 
 const pesanTerakhir = new Map();
 const daftarPlayNext = new Map();
 const cacheLirik = new Map();
 const voiceChannelTerakhir = new Map();
+const pingNodeCache = new Map();      // nodeId -> { ping: number | null, updatedAt: number }
 
 // Menyimpan seluruh lagu yang sudah diputar pada sesi aktif (urutan kronologis: terlama -> terbaru)
 const riwayatSesi = new Map();        // guildId -> Track[]
@@ -373,7 +375,10 @@ function potongTeks(teks, max = 65) {
 }
 
 async function cekPingNode(node) {
-  if (!node.connected) return null;
+  if (!node?.connected) {
+    if (node?.id) pingNodeCache.delete(node.id);
+    return null;
+  }
   try {
     const mulai = Date.now();
     const protocol = node.options.secure ? "https" : "http";
@@ -382,11 +387,29 @@ async function cekPingNode(node) {
       headers: { Authorization: node.options.authorization },
       signal: AbortSignal.timeout(4000),
     });
-    if (!res.ok) return null;
-    return Date.now() - mulai;
+    if (!res.ok) {
+      pingNodeCache.set(node.id, { ping: null, updatedAt: Date.now() });
+      return null;
+    }
+    const pingMs = Date.now() - mulai;
+    pingNodeCache.set(node.id, { ping: pingMs, updatedAt: Date.now() });
+    return pingMs;
   } catch {
+    pingNodeCache.set(node.id, { ping: null, updatedAt: Date.now() });
     return null;
   }
+}
+
+async function perbaruiSemuaPingNode() {
+  if (sedangShutdown) return;
+  const daftarNode = [...client.lavalink.nodeManager.nodes.values()].filter((n) => n.connected);
+  await Promise.allSettled(daftarNode.map((node) => cekPingNode(node)));
+}
+
+function dapatkanPingTercatat(nodeId) {
+  const data = pingNodeCache.get(nodeId);
+  if (!data || typeof data.ping !== "number") return null;
+  return data.ping;
 }
 
 function formatPersenCpu(nilai) {
@@ -395,17 +418,48 @@ function formatPersenCpu(nilai) {
     : "-";
 }
 
-function cariNodeAlternatifTerbaik(nodeAktifId) {
+// Pilih node terbaik: prioritaskan node dengan ping <= BATAS_PING_TINGGI_MS,
+// dan baru pakai node ping tinggi sebagai fallback darurat jika semua node sehat sedang offline.
+async function pilihNodeTerbaik({ excludeId = null, cekUlangJikaKosong = false } = {}) {
   const kandidat = [...client.lavalink.nodeManager.nodes.values()].filter(
-    (n) => n.connected && n.id !== nodeAktifId
+    (n) => n.connected && n.id !== excludeId
   );
   if (!kandidat.length) return null;
 
+  if (cekUlangJikaKosong) {
+    const perluCek = kandidat.filter((n) => {
+      const cache = pingNodeCache.get(n.id);
+      return !cache || Date.now() - cache.updatedAt > 90_000;
+    });
+    if (perluCek.length > 0) {
+      await Promise.allSettled(perluCek.map((n) => cekPingNode(n)));
+    }
+  }
+
+  const nodeSehat = kandidat.filter((n) => {
+    const ping = dapatkanPingTercatat(n.id);
+    return ping !== null && ping <= BATAS_PING_TINGGI_MS;
+  });
+
+  if (nodeSehat.length > 0) {
+    nodeSehat.sort((a, b) => {
+      const pingA = dapatkanPingTercatat(a.id) ?? BATAS_PING_TINGGI_MS;
+      const pingB = dapatkanPingTercatat(b.id) ?? BATAS_PING_TINGGI_MS;
+      const loadA = a.stats?.cpu?.systemLoad ?? 0;
+      const loadB = b.stats?.cpu?.systemLoad ?? 0;
+      const skorA = pingA + loadA * 300 + (a.stats?.playingPlayers ?? 0) * 2;
+      const skorB = pingB + loadB * 300 + (b.stats?.playingPlayers ?? 0) * 2;
+      return skorA - skorB;
+    });
+    return nodeSehat[0];
+  }
+
+  // Fallback darurat: semua node yang online melewati batas ping -> pilih yang ping-nya terendah
   kandidat.sort((a, b) => {
-    const loadA = a.stats?.cpu?.systemLoad ?? 1;
-    const loadB = b.stats?.cpu?.systemLoad ?? 1;
-    if (loadA !== loadB) return loadA - loadB;
-    return (a.stats?.playingPlayers ?? 0) - (b.stats?.playingPlayers ?? 0);
+    const pingA = dapatkanPingTercatat(a.id) ?? 9999;
+    const pingB = dapatkanPingTercatat(b.id) ?? 9999;
+    if (pingA !== pingB) return pingA - pingB;
+    return (a.stats?.cpu?.systemLoad ?? 1) - (b.stats?.cpu?.systemLoad ?? 1);
   });
 
   return kandidat[0];
@@ -431,9 +485,13 @@ async function buatPayloadStatus(guildId, pingResponsMs) {
       const playerCount = node.stats?.playingPlayers ?? 0;
       const totalPlayers = node.stats?.players ?? 0;
       const tagAktif = nodeAktifId === node.id ? " ⭐ *(Dipakai di sini)*" : "";
+      const tagPingTinggi =
+        node.connected && pingMs !== null && pingMs > BATAS_PING_TINGGI_MS
+          ? " ⚠️ *(Cadangan darurat)*"
+          : "";
 
       return [
-        `**${node.id}** — ${status}${tagAktif}`,
+        `**${node.id}** — ${status}${tagAktif}${tagPingTinggi}`,
         `└ Ping: \`${pingTeks}\` • CPU: \`${cpuSys}\` *(LL: \`${cpuLl}\`)* • Player: \`${playerCount}/${totalPlayers}\``,
       ].join("\n");
     })
@@ -457,7 +515,9 @@ async function buatPayloadStatus(guildId, pingResponsMs) {
         value: hasilNode.length ? hasilNode.join("\n\n") : "Tidak ada node terkonfigurasi.",
       }
     )
-    .setFooter({ text: "LL = beban CPU khusus proses Lavalink • Pakai tombol atau /switchnode untuk pindah node" })
+    .setFooter({
+      text: `Batas auto-pilih: ≤ ${BATAS_PING_TINGGI_MS} ms • LL = CPU Lavalink • Pakai tombol atau /switchnode untuk pindah manual`,
+    })
     .setTimestamp();
 
   const tombol = [];
@@ -1023,7 +1083,8 @@ process.on("uncaughtException", (err) => {
   console.error("Uncaught Exception:", err);
 });
 
-setInterval(simpanSesiOtomatis, 15000).unref();
+setInterval(simpanSesiOtomatis, 15_000).unref();
+setInterval(perbaruiSemuaPingNode, 60_000).unref();
 
 // --- Fungsi Lirik & Romanisasi ---
 const REGEX_NON_LATIN =
@@ -1611,19 +1672,25 @@ async function tambahLagu(interaction, query) {
 
   await interaction.deferReply();
 
-  if (!existingPlayer) {
-    resetLogSkip(interaction.guild?.name || interaction.guildId);
-  }
+  let player = existingPlayer;
+  if (!player) {
+    const nodeTerbaik = await pilihNodeTerbaik({ cekUlangJikaKosong: true });
+    if (!nodeTerbaik) {
+      return interaction.editReply(
+        "Semua server Lavalink lagi offline sekarang. Coba cek `/status` atau tunggu sebentar ya."
+      );
+    }
 
-  const player =
-    existingPlayer ||
-    client.lavalink.createPlayer({
+    resetLogSkip(interaction.guild?.name || interaction.guildId);
+    player = client.lavalink.createPlayer({
       guildId: interaction.guildId,
       voiceChannelId: voiceChannel.id,
       textChannelId: interaction.channelId,
+      node: nodeTerbaik.id,
       selfDeaf: true,
       volume: 100,
     });
+  }
 
   if (!player.connected) await player.connect();
 
@@ -1993,9 +2060,33 @@ async function cariPenggantiAudio(player, track) {
 // --- Event Lavalink ---
 client.on("raw", (d) => client.lavalink.sendRawData(d));
 
-client.lavalink.nodeManager.on("connect", (node) => {
+client.lavalink.nodeManager.on("connect", async (node) => {
   console.log(`Lavalink "${node.id}" berhasil tersambung!`);
-  pulihkanSesi(node);
+  const pingMs = await cekPingNode(node);
+
+  if (sudahPulihkanSesi || sedangPulih) return;
+  if (!fs.existsSync(FILE_SESI)) {
+    sudahPulihkanSesi = true;
+    return;
+  }
+
+  const totalNode = client.lavalink.nodeManager.nodes.size;
+  const pingTinggi = pingMs === null || pingMs > BATAS_PING_TINGGI_MS;
+
+  if (pingTinggi && totalNode > 1) {
+    // Beri jeda 2.5 detik biar node lain yang lebih cepat sempat konek duluan
+    setTimeout(async () => {
+      if (sudahPulihkanSesi || sedangPulih) return;
+      const terbaik = await pilihNodeTerbaik({ cekUlangJikaKosong: false });
+      if (terbaik) await pulihkanSesi(terbaik);
+    }, 2500).unref();
+  } else {
+    await pulihkanSesi(node);
+  }
+});
+
+client.lavalink.nodeManager.on("disconnect", (node) => {
+  pingNodeCache.delete(node.id);
 });
 
 client.lavalink.nodeManager.on("error", (node, error) => {
@@ -2267,20 +2358,22 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
       if (commandName === "switchnode") {
         const nodeDiminta = interaction.options.getString("node")?.trim();
-        let targetNodeId = nodeDiminta;
+        await interaction.deferReply();
 
+        let targetNodeId = nodeDiminta;
         if (!targetNodeId) {
-          const alternatif = cariNodeAlternatifTerbaik(player.node?.id);
+          const alternatif = await pilihNodeTerbaik({
+            excludeId: player.node?.id,
+            cekUlangJikaKosong: true,
+          });
           if (!alternatif) {
-            return interaction.reply({
-              content: "Nggak ada server Lavalink cadangan lain yang sedang online.",
-              flags: MessageFlags.Ephemeral,
-            });
+            return interaction.editReply(
+              "Nggak ada server Lavalink cadangan lain yang sedang online."
+            );
           }
           targetNodeId = alternatif.id;
         }
 
-        await interaction.deferReply();
         const hasil = await pindahNodePlayer(player, targetNodeId);
         return interaction.editReply(hasil.pesan);
       }
