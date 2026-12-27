@@ -38,10 +38,22 @@ const nodes = [
   },
 ];
 
+const statusUrlNode = new Map();
+
+function normalisasiUrl(url) {
+  const bersih = (url || "").trim();
+  if (!bersih) return null;
+  return /^https?:\/\//i.test(bersih) ? bersih : `https://${bersih}`;
+}
+
+const urlMain = normalisasiUrl(process.env.LAVALINK_STATUS_URL);
+if (urlMain) statusUrlNode.set("main-node", urlMain);
+
 // Opsional: node cadangan (LAVALINK_HOST_2, LAVALINK_HOST_3, dst.)
 for (let i = 2; process.env[`LAVALINK_HOST_${i}`]; i++) {
+  const id = i === 2 ? "backup-node" : `backup-node-${i}`;
   nodes.push({
-    id: i === 2 ? "backup-node" : `backup-node-${i}`,
+    id,
     host: process.env[`LAVALINK_HOST_${i}`],
     port: Number(process.env[`LAVALINK_PORT_${i}`]) || 443,
     authorization: process.env[`LAVALINK_PASSWORD_${i}`] || "youshallnotpass",
@@ -50,6 +62,9 @@ for (let i = 2; process.env[`LAVALINK_HOST_${i}`]; i++) {
     retryAmount: 100,
     retryDelay: 30_000,
   });
+
+  const urlCadangan = normalisasiUrl(process.env[`LAVALINK_STATUS_URL_${i}`]);
+  if (urlCadangan) statusUrlNode.set(id, urlCadangan);
 }
 
 client.lavalink = new LavalinkManager({
@@ -489,9 +504,11 @@ async function buatPayloadStatus(guildId, pingResponsMs) {
         node.connected && pingMs !== null && pingMs > BATAS_PING_TINGGI_MS
           ? " ⚠️ *(Cadangan darurat)*"
           : "";
+      const urlStatus = statusUrlNode.get(node.id);
+      const linkStatus = urlStatus ? ` • [Cek Web](${urlStatus})` : "";
 
       return [
-        `**${node.id}** — ${status}${tagAktif}${tagPingTinggi}`,
+        `**${node.id}** — ${status}${linkStatus}${tagAktif}${tagPingTinggi}`,
         `└ Ping: \`${pingTeks}\` • CPU: \`${cpuSys}\` *(LL: \`${cpuLl}\`)* • Player: \`${playerCount}/${totalPlayers}\``,
       ].join("\n");
     })
