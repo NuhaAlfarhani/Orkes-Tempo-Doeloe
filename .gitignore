@@ -1,3 +1,7 @@
+# Music skipped logs
+skipped_tracks.txt
+session.json
+
 # Logs
 logs
 *.log
