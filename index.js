@@ -64,11 +64,12 @@ client.lavalink = new LavalinkManager({
     username: "MusicBot",
   },
   playerOptions: {
-    defaultSearchPlatform: "ytsearch",
+    defaultSearchPlatform: "ytmsearch",
   },
 });
 
 const FILE_SESI = path.join(__dirname, "session.json");
+const FILE_LOG_SKIP = path.join(__dirname, "skipped_tracks.txt");
 const BATAS_UMUR_SESI_MS = 5 * 60 * 1000; // Sesi dianggap basi kalau bot mati > 5 menit
 
 const pesanTerakhir = new Map();
@@ -82,6 +83,7 @@ const trackAktifTerakhir = new Map(); // guildId -> Track
 const skipPushRiwayat = new Set();    // guildId (penanda saat navigasi manual Prev / Jump / Reshuffle)
 const sedangPindahNode = new Set();   // guildId (penanda saat migrasi node aktif)
 const waktuPindahNode = new Map();    // guildId -> timestamp ms
+const trackSudahFallback = new Set(); // pengaman biar fallback audio tidak looping
 
 const WAKTU_VC_KOSONG_MS = 60 * 1000;        // 1 menit
 const WAKTU_IDLE_MS = 3 * 60 * 1000;         // 3 menit
@@ -93,6 +95,54 @@ const timerIdle = new Map();   // guildId -> timeout
 let sedangShutdown = false;
 let sedangPulih = false;
 let sudahPulihkanSesi = false;
+
+// --- Log Lagu Bermasalah (di-reset tiap sesi baru) ---
+function formatWaktuLog(date = new Date()) {
+  return (
+    date.toLocaleString("id-ID", {
+      timeZone: "Asia/Jakarta",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }) + " WIB"
+  );
+}
+
+function resetLogSkip(guildName = "-") {
+  try {
+    const header = [
+      "=== LAPORAN LAGU BERMASALAH (SESI BARU) ===",
+      `Server : ${guildName}`,
+      `Mulai  : ${formatWaktuLog()}`,
+      "===========================================",
+      "",
+    ].join("\n");
+    fs.writeFileSync(FILE_LOG_SKIP, header, "utf8");
+  } catch (err) {
+    console.error("Gagal mereset skipped_tracks.txt:", err.message);
+  }
+}
+
+function catatLaguBermasalah(track, status = "KE-SKIP", detail = "-") {
+  if (!track?.info) return;
+  try {
+    if (!fs.existsSync(FILE_LOG_SKIP)) {
+      resetLogSkip();
+    }
+    const judul = track.info.title || "Lagu Tanpa Judul";
+    const artis = track.info.author || "Unknown";
+    const uri = track.info.uri || "-";
+    const detailBersih = String(detail || "-").replace(/\s+/g, " ").trim();
+    const baris = `[${formatWaktuLog()}] [${status}] ${judul} — ${artis} | Info: ${detailBersih} | Link: ${uri}\n`;
+    fs.appendFileSync(FILE_LOG_SKIP, baris, "utf8");
+  } catch (err) {
+    console.error("Gagal mencatat lagu ke skipped_tracks.txt:", err.message);
+  }
+}
 
 function batalTimerKosong(guildId) {
   const data = timerKosong.get(guildId);
@@ -1561,6 +1611,10 @@ async function tambahLagu(interaction, query) {
 
   await interaction.deferReply();
 
+  if (!existingPlayer) {
+    resetLogSkip(interaction.guild?.name || interaction.guildId);
+  }
+
   const player =
     existingPlayer ||
     client.lavalink.createPlayer({
@@ -1885,6 +1939,57 @@ function hapusPesanTerakhir(guildId) {
   }
 }
 
+// --- Auto-Fallback Versi Audio saat Video Klip Error ---
+async function cariPenggantiAudio(player, track) {
+  const judulBersih = bersihkanJudulLagu(track?.info?.title || "");
+  const artisBersih = bersihkanNamaArtis(track?.info?.author || "");
+  const idGagal = track?.info?.identifier || null;
+  const durasiAsli = track?.info?.duration ?? track?.info?.length ?? 0;
+
+  if (!judulBersih) return null;
+
+  const judulSudahAdaArtis =
+    artisBersih && judulBersih.toLowerCase().includes(artisBersih.toLowerCase());
+  const queryDasar =
+    artisBersih && !judulSudahAdaArtis ? `${judulBersih} ${artisBersih}` : judulBersih;
+
+  // Prioritas pengganti: audio YT Music -> audio YouTube biasa -> SoundCloud
+  const rencanaCari = [
+    { query: queryDasar, source: "ytmsearch" },
+    { query: `${queryDasar} official audio`, source: "ytsearch" },
+    { query: queryDasar, source: "scsearch" },
+  ];
+
+  for (const rencana of rencanaCari) {
+    try {
+      const res = await player.search(rencana, track.requester || null);
+      if (!res?.tracks?.length) continue;
+
+      const kandidat = res.tracks.filter(
+        (t) =>
+          t?.encoded &&
+          t.encoded !== track.encoded &&
+          (!idGagal || t.info?.identifier !== idGagal)
+      );
+      if (!kandidat.length) continue;
+
+      if (durasiAsli > 0) {
+        kandidat.sort((a, b) => {
+          const diffA = Math.abs((a.info?.duration ?? a.info?.length ?? 0) - durasiAsli);
+          const diffB = Math.abs((b.info?.duration ?? b.info?.length ?? 0) - durasiAsli);
+          return diffA - diffB;
+        });
+      }
+
+      return kandidat[0];
+    } catch {
+      continue;
+    }
+  }
+
+  return null;
+}
+
 // --- Event Lavalink ---
 client.on("raw", (d) => client.lavalink.sendRawData(d));
 
@@ -1957,20 +2062,105 @@ client.lavalink.on("playerDestroy", (player) => {
   simpanSesiOtomatis();
 });
 
-client.lavalink.on("trackError", (player, track, payload) => {
+client.lavalink.on("trackError", async (player, track, payload) => {
   console.error("Gagal memutar lagu:", track?.info?.title, payload);
 
   if (trackAktifTerakhir.get(player.guildId) === track) {
     trackAktifTerakhir.delete(player.guildId);
   }
 
+  const alasanError =
+    payload?.exception?.message ||
+    payload?.exception?.cause ||
+    payload?.error ||
+    "Gagal diputar";
   const channel = client.channels.cache.get(player.textChannelId);
-  if (channel && track?.info?.title) {
-    channel
-      .send(`⚠️ Gagal memutar **${track.info.title}** (video dibatasi region/tidak tersedia), otomatis dilewati.`)
-      .then((msg) => setTimeout(() => msg.delete().catch(() => {}), 10000))
-      .catch(() => {});
+  const kunciTrack = track?.info?.identifier || track?.encoded;
+
+  // Pengaman biar nggak looping kalau versi alternatifnya ikut gagal
+  if (!track || (kunciTrack && trackSudahFallback.has(kunciTrack))) {
+    if (kunciTrack) trackSudahFallback.delete(kunciTrack);
+    catatLaguBermasalah(track, "KE-SKIP - Fallback Gagal", alasanError);
+    if (channel && track?.info?.title) {
+      channel
+        .send(`⚠️ Gagal memutar **${track.info.title}** (versi alternatif juga gagal), otomatis dilewati.`)
+        .then((msg) => setTimeout(() => msg.delete().catch(() => {}), 10000))
+        .catch(() => {});
+    }
+    return;
   }
+
+  const pengganti = await cariPenggantiAudio(player, track);
+  const activePlayer = client.lavalink.getPlayer(player.guildId);
+
+  if (!pengganti || !activePlayer) {
+    catatLaguBermasalah(track, "KE-SKIP - Pengganti Tidak Ketemu", alasanError);
+    if (channel && track?.info?.title) {
+      channel
+        .send(`⚠️ Gagal memutar **${track.info.title}** (video dibatasi & versi audio tidak ketemu), otomatis dilewati.`)
+        .then((msg) => setTimeout(() => msg.delete().catch(() => {}), 10000))
+        .catch(() => {});
+    }
+    return;
+  }
+
+  const kunciPengganti = pengganti.info?.identifier || pengganti.encoded;
+  if (kunciPengganti) {
+    trackSudahFallback.add(kunciPengganti);
+    setTimeout(() => trackSudahFallback.delete(kunciPengganti), 60_000).unref();
+  }
+
+  try {
+    const sedangJalan = activePlayer.queue.current;
+
+    if (!activePlayer.playing && !activePlayer.paused) {
+      batalTimerIdle(activePlayer.guildId);
+      skipPushRiwayat.add(activePlayer.guildId);
+      await activePlayer.play({ clientTrack: pengganti, paused: false });
+    } else if (
+      sedangJalan &&
+      sedangJalan.encoded !== track.encoded &&
+      activePlayer.position < 5000
+    ) {
+      activePlayer.queue.tracks.unshift(sedangJalan);
+      if (activePlayer.queue.utils?.save) {
+        await activePlayer.queue.utils.save();
+      }
+      skipPushRiwayat.add(activePlayer.guildId);
+      await activePlayer.play({ clientTrack: pengganti, paused: false });
+    } else if (sedangJalan && sedangJalan.encoded === track.encoded) {
+      skipPushRiwayat.add(activePlayer.guildId);
+      await activePlayer.play({ clientTrack: pengganti, paused: false });
+    } else {
+      activePlayer.queue.tracks.unshift(pengganti);
+      if (activePlayer.queue.utils?.save) {
+        await activePlayer.queue.utils.save();
+      }
+      updatePanelAktif(activePlayer);
+      simpanSesiOtomatis();
+    }
+
+    catatLaguBermasalah(track, "DIALIHKAN KE AUDIO", `${alasanError} -> ${pengganti.info.title}`);
+
+    if (channel) {
+      channel
+        .send(
+          `🔁 Video klip **${track.info.title}** gagal diputar — otomatis dialihkan ke versi audio: **${pengganti.info.title}** (*${pengganti.info.author}*).`
+        )
+        .then((msg) => setTimeout(() => msg.delete().catch(() => {}), 12000))
+        .catch(() => {});
+    }
+  } catch (err) {
+    skipPushRiwayat.delete(activePlayer.guildId);
+    catatLaguBermasalah(track, "KE-SKIP - Gagal Putar Pengganti", err.message);
+    console.error("Gagal memutar track pengganti:", err.message);
+  }
+});
+
+client.lavalink.on("trackStuck", (player, track, payload) => {
+  const batasMs = payload?.thresholdMs ? `Macet > ${payload.thresholdMs}ms` : "Audio macet";
+  console.error("Lagu macet (trackStuck):", track?.info?.title, batasMs);
+  catatLaguBermasalah(track, "KE-SKIP - Macet", batasMs);
 });
 
 // --- Event Discord Ready & Server Baru ---
@@ -2332,7 +2522,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
         const hasil = await pindahNodePlayer(player, targetNodeId);
 
-        // Perbarui embed /status di atasnya biar tag "Aktif" langsung ikut bergeser
         if (hasil.ok && interaction.message) {
           const payloadStatus = await buatPayloadStatus(interaction.guildId, pingRespons);
           await interaction.message.edit(payloadStatus).catch(() => {});
