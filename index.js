@@ -108,6 +108,9 @@ const WAKTU_CACHE_LIRIK_MS = 10 * 60 * 1000; // 10 menit
 
 const timerKosong = new Map(); // guildId -> { timeout, autoPaused }
 const timerIdle = new Map();   // guildId -> timeout
+const arsipSesiIdle = new Map();   // guildId -> { tracks, savedAt }
+const waktuPanelHabis = new Map(); // anti-dobel kirim panel antrean habis
+const WAKTU_ARSIP_IDLE_MS = 30 * 60 * 1000; // Sesi idle tetap bisa di-shuffle ulang selama 30 menit
 
 let sedangShutdown = false;
 let sedangPulih = false;
@@ -186,17 +189,90 @@ function mulaiTimerIdle(player) {
     const activePlayer = client.lavalink.getPlayer(player.guildId);
     if (!activePlayer || activePlayer.playing || activePlayer.queue.tracks.length > 0) return;
 
+    const { semua } = dapatkanDaftarSesi(activePlayer);
+    const bisaDiulang = semua.length >= 2;
+    if (bisaDiulang) {
+      arsipSesiIdle.set(activePlayer.guildId, {
+        tracks: semua.map((x) => serialisasiTrack(x.track)).filter(Boolean),
+        savedAt: Date.now(),
+      });
+    }
+
     const channel = client.channels.cache.get(activePlayer.textChannelId);
     await activePlayer.destroy();
 
     if (channel) {
+      const infoUlang = bisaDiulang
+        ? " *(Masih bisa `/shuffle` dalam 30 menit ke depan buat muter ulang sesi tadi)*"
+        : "";
       channel
-        .send("💤 Antrean kosong dan nggak ada aktivitas selama 3 menit. Bot keluar otomatis biar hemat resource.")
+        .send(`💤 Antrean kosong dan nggak ada aktivitas selama 3 menit. Bot keluar otomatis biar hemat resource.${infoUlang}`)
         .catch(() => {});
     }
   }, WAKTU_IDLE_MS);
 
   timerIdle.set(player.guildId, timeout);
+}
+
+client.lavalink.on("queueEnd", (player) => {
+  if (sedangPindahNode.has(player.guildId)) return;
+  arsipkanTrackAktif(player.guildId);
+  hapusPlayNextGuild(player.guildId);
+  hapusPesanTerakhir(player.guildId);
+  mulaiTimerIdle(player);
+  kirimPanelAntreanHabis(player);
+  resetStatusJikaSepi(player.guildId);
+  updateStatusVoice(player, null);
+  simpanSesiOtomatis();
+});
+
+async function kirimPanelAntreanHabis(player) {
+  const guildId = player.guildId;
+  if (Date.now() - (waktuPanelHabis.get(guildId) || 0) < 2000) return;
+
+  const totalRiwayat = dapatkanRiwayat(guildId).length;
+  if (totalRiwayat === 0) return;
+
+  const channel = client.channels.cache.get(player.textChannelId);
+  if (!channel) return;
+
+  waktuPanelHabis.set(guildId, Date.now());
+  hapusPesanTerakhir(guildId);
+
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId("btn_shuffle")
+      .setLabel("Acak Ulang Sesi")
+      .setEmoji("🔀")
+      .setStyle(ButtonStyle.Primary)
+      .setDisabled(totalRiwayat < 2),
+    new ButtonBuilder()
+      .setCustomId("btn_prev")
+      .setLabel("Lagu Terakhir")
+      .setEmoji("⏮️")
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId("btn_queue")
+      .setLabel("Playlist")
+      .setEmoji("📜")
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId("btn_stop")
+      .setLabel("Stop")
+      .setEmoji("⏹️")
+      .setStyle(ButtonStyle.Danger)
+  );
+
+  const msg = await channel
+    .send({
+      content: `✅ Seluruh **${totalRiwayat}** lagu di playlist sesi sudah selesai! Bot bakal keluar otomatis dalam **3 menit** kalau nggak ada aktivitas.`,
+      components: [row],
+    })
+    .catch(() => null);
+
+  if (msg) {
+    pesanTerakhir.set(guildId, msg);
+  }
 }
 
 // --- Helper Riwayat & Playlist Sesi ---
@@ -224,7 +300,8 @@ function bersihkanSesiGuild(guildId) {
 
 function dapatkanDaftarSesi(player) {
   const riwayat = dapatkanRiwayat(player.guildId);
-  const current = player.queue.current || null;
+  const sedangAktif = Boolean(player.queue.current && (player.playing || player.paused));
+  const current = sedangAktif ? player.queue.current : null;
   const upcoming = player.queue.tracks;
   const semua = [
     ...riwayat.map((t) => ({ track: t, status: "riwayat" })),
@@ -340,7 +417,17 @@ const commands = [
     .setDescription("Hentikan musik, reset playlist sesi, dan keluarkan bot dari VC"),
   new SlashCommandBuilder()
     .setName("status")
-    .setDescription("Cek ping bot, beban CPU & node Lavalink aktif, uptime, dan RAM"),
+    .setDescription("Cek ping bot, beban CPU & node Lavalink aktif, uptime, dan RAM")
+    .addStringOption((opt) =>
+      opt
+        .setName("tampilan")
+        .setDescription("Tampilkan ke semua orang di chat atau hanya ke kamu")
+        .addChoices(
+          { name: "Private (hanya aku yang lihat)", value: "private" },
+          { name: "Public (tampilkan di chat)", value: "public" }
+        )
+        .setRequired(false)
+    ),
   new SlashCommandBuilder()
     .setName("switchnode")
     .setDescription("Pindahkan pemutar musik ke server Lavalink lain tanpa memutus playlist")
@@ -480,7 +567,56 @@ async function pilihNodeTerbaik({ excludeId = null, cekUlangJikaKosong = false }
   return kandidat[0];
 }
 
-async function buatPayloadStatus(guildId, pingResponsMs) {
+function buatBarisTombolStatus(guildId, { isPublic = false, sudahDiSummon = false } = {}) {
+  const activePlayer = guildId ? client.lavalink.getPlayer(guildId) : null;
+  const nodeAktifId = activePlayer?.node?.id || null;
+  const daftarNode = [...client.lavalink.nodeManager.nodes.values()];
+  const rows = [];
+
+  if (activePlayer) {
+    const nodeAlternatif = daftarNode
+      .filter((n) => n.connected && n.id !== nodeAktifId)
+      .slice(0, 5);
+
+    if (nodeAlternatif.length > 0) {
+      rows.push(
+        new ActionRowBuilder().addComponents(
+          nodeAlternatif.map((node) =>
+            new ButtonBuilder()
+              .setCustomId(`btn_switchnode_${node.id}`)
+              .setLabel(`Pindah ke ${node.id}`)
+              .setEmoji("🔄")
+              .setStyle(ButtonStyle.Primary)
+          )
+        )
+      );
+    }
+  }
+
+  const tombolAksi = [
+    new ButtonBuilder()
+      .setCustomId("btn_status_refresh")
+      .setLabel("Refresh")
+      .setEmoji("📡")
+      .setStyle(ButtonStyle.Secondary),
+  ];
+
+  if (!isPublic) {
+    tombolAksi.push(
+      new ButtonBuilder()
+        .setCustomId("btn_status_summon")
+        .setLabel(sudahDiSummon ? "Udah di-summon!" : "Summon biar bisa diliat semua!")
+        .setEmoji("📢")
+        .setStyle(sudahDiSummon ? ButtonStyle.Secondary : ButtonStyle.Success)
+        .setDisabled(Boolean(sudahDiSummon))
+    );
+  }
+
+  rows.push(new ActionRowBuilder().addComponents(tombolAksi));
+  return rows;
+}
+
+async function buatPayloadStatus(guildId, pingResponsMs, opsiTombol = {}) {
   const wsPing = client.ws.ping >= 0 ? `${client.ws.ping} ms` : "-";
   const ramMB = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
   const uptime = formatUptime(client.uptime || 0);
@@ -537,34 +673,9 @@ async function buatPayloadStatus(guildId, pingResponsMs) {
     })
     .setTimestamp();
 
-  const tombol = [];
-  if (activePlayer) {
-    const nodeAlternatif = daftarNode
-      .filter((n) => n.connected && n.id !== nodeAktifId)
-      .slice(0, 4);
-
-    for (const node of nodeAlternatif) {
-      tombol.push(
-        new ButtonBuilder()
-          .setCustomId(`btn_switchnode_${node.id}`)
-          .setLabel(`Pindah ke ${node.id}`)
-          .setEmoji("🔄")
-          .setStyle(ButtonStyle.Primary)
-      );
-    }
-  }
-
-  tombol.push(
-    new ButtonBuilder()
-      .setCustomId("btn_status_refresh")
-      .setLabel("Refresh")
-      .setEmoji("📡")
-      .setStyle(ButtonStyle.Secondary)
-  );
-
   return {
     embeds: [embed],
-    components: [new ActionRowBuilder().addComponents(tombol)],
+    components: buatBarisTombolStatus(guildId, opsiTombol),
   };
 }
 
@@ -1710,6 +1821,7 @@ async function tambahLagu(interaction, query) {
   }
 
   if (!player.connected) await player.connect();
+  arsipSesiIdle.delete(interaction.guildId);
 
   const res = await player.search({ query }, interaction.user);
 
@@ -2307,10 +2419,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
 
       if (commandName === "status") {
+        const tampilan = interaction.options.getString("tampilan") || "private";
+        const isPublic = tampilan === "public";
         const mulai = Date.now();
-        await interaction.deferReply();
+        await interaction.deferReply(isPublic ? {} : { flags: MessageFlags.Ephemeral });
         const pingRespons = Date.now() - mulai;
-        const payload = await buatPayloadStatus(interaction.guildId, pingRespons);
+        const payload = await buatPayloadStatus(interaction.guildId, pingRespons, { isPublic });
         return interaction.editReply(payload);
       }
 
@@ -2354,6 +2468,70 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return interaction.reply(buatHalamanQueue(player, halaman));
       }
 
+      if (commandName === "shuffle" && !player) {
+        const arsip = arsipSesiIdle.get(interaction.guildId);
+        if (!arsip || arsip.tracks.length < 2 || Date.now() - arsip.savedAt > WAKTU_ARSIP_IDLE_MS) {
+          arsipSesiIdle.delete(interaction.guildId);
+          return interaction.reply({
+            content: "Lagi nggak ada lagu yang diputar (dan nggak ada sesi idle yang bisa diacak ulang).",
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+
+        const voiceChannel = interaction.member?.voice?.channel;
+        if (!voiceChannel) {
+          return interaction.reply({
+            content: "Masuk ke voice channel dulu buat muter ulang playlist sesi terakhir!",
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+
+        await interaction.deferReply();
+        const nodeTerbaik = await pilihNodeTerbaik({ cekUlangJikaKosong: true });
+        if (!nodeTerbaik) {
+          return interaction.editReply(
+            "Semua server Lavalink lagi offline sekarang. Coba cek `/status` ya."
+          );
+        }
+
+        const daftarTrack = await bangunUlangDaftarTrack(nodeTerbaik, arsip.tracks);
+        if (daftarTrack.length < 2) {
+          arsipSesiIdle.delete(interaction.guildId);
+          return interaction.editReply("Gagal memuat ulang lagu dari sesi terakhir.");
+        }
+
+        arsipSesiIdle.delete(interaction.guildId);
+        const acak = acakArray(daftarTrack);
+        const [laguPertama, ...sisa] = acak;
+
+        const newPlayer = client.lavalink.createPlayer({
+          guildId: interaction.guildId,
+          voiceChannelId: voiceChannel.id,
+          textChannelId: interaction.channelId,
+          node: nodeTerbaik.id,
+          selfDeaf: true,
+          volume: 100,
+        });
+
+        if (!newPlayer.connected) await newPlayer.connect();
+        riwayatSesi.set(interaction.guildId, []);
+        if (sisa.length > 0) {
+          await newPlayer.queue.add(sisa);
+        }
+
+        skipPushRiwayat.add(interaction.guildId);
+        try {
+          await newPlayer.play({ clientTrack: laguPertama, paused: false });
+        } catch (err) {
+          skipPushRiwayat.delete(interaction.guildId);
+          throw err;
+        }
+
+        return interaction.editReply(
+          `🔀 Masuk VC lagi & mengacak ulang seluruh **${acak.length}** lagu dari sesi terakhir — mulai dari **${laguPertama.info.title}**!`
+        );
+      }
+      
       const butuhLaguAktif = !["stop", "previous", "jump", "move", "shuffle", "switchnode"].includes(commandName);
       if (!player || (butuhLaguAktif && !player.queue.current)) {
         return interaction.reply({
@@ -2473,6 +2651,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
 
       if (commandName === "stop") {
+        arsipSesiIdle.delete(interaction.guildId);
         await player.destroy();
         return interaction.reply("⏹️ Musik dihentikan, playlist sesi di-reset, dan bot keluar dari voice channel.");
       }
@@ -2488,13 +2667,43 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
 
       // Tombol Refresh di embed /status
-      if (interaction.customId === "btn_status_refresh") {
-        const mulai = Date.now();
-        await interaction.deferUpdate();
-        const pingRespons = Date.now() - mulai;
-        const payload = await buatPayloadStatus(interaction.guildId, pingRespons);
-        return interaction.editReply(payload);
+      // Tombol Refresh di embed /status
+    if (interaction.customId === "btn_status_refresh") {
+      const isPublic = !interaction.message?.flags?.has(MessageFlags.Ephemeral);
+      const mulai = Date.now();
+      await interaction.deferUpdate();
+      const pingRespons = Date.now() - mulai;
+      const payload = await buatPayloadStatus(interaction.guildId, pingRespons, { isPublic });
+      return interaction.editReply(payload);
+    }
+
+    // Tombol Summon /status private ke chat publik
+    if (interaction.customId === "btn_status_summon") {
+      const mulai = Date.now();
+      await interaction.deferUpdate();
+      const pingRespons = Date.now() - mulai;
+      const payloadPublik = await buatPayloadStatus(interaction.guildId, pingRespons, {
+        isPublic: true,
+      });
+
+      await interaction.editReply({
+        embeds: payloadPublik.embeds,
+        components: buatBarisTombolStatus(interaction.guildId, {
+          isPublic: false,
+          sudahDiSummon: true,
+        }),
+      });
+
+      if (interaction.channel) {
+        await interaction.channel
+          .send({
+            content: `📡 Status di-summon oleh <@${interaction.user.id}>:`,
+            ...payloadPublik,
+          })
+          .catch(() => {});
       }
+      return;
+    }
 
       // Navigasi halaman lirik
       if (interaction.customId.startsWith("lyrics_page_")) {
@@ -2624,23 +2833,36 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
 
       // Tombol Pindah Node dari embed /status
-      if (interaction.customId.startsWith("btn_switchnode_")) {
-        const targetNodeId = interaction.customId.replace("btn_switchnode_", "");
-        const mulai = Date.now();
-        await interaction.deferReply();
-        const pingRespons = Date.now() - mulai;
+      // Tombol Pindah Node dari embed /status
+    if (interaction.customId.startsWith("btn_switchnode_")) {
+      const targetNodeId = interaction.customId.replace("btn_switchnode_", "");
+      const isPublic = !interaction.message?.flags?.has(MessageFlags.Ephemeral);
+      const mulai = Date.now();
+      await interaction.deferUpdate();
+      const pingRespons = Date.now() - mulai;
 
-        const hasil = await pindahNodePlayer(player, targetNodeId);
+      const hasil = await pindahNodePlayer(player, targetNodeId);
 
-        if (hasil.ok && interaction.message) {
-          const payloadStatus = await buatPayloadStatus(interaction.guildId, pingRespons);
-          await interaction.message.edit(payloadStatus).catch(() => {});
+      if (hasil.ok) {
+        const payloadStatus = await buatPayloadStatus(interaction.guildId, pingRespons, {
+          isPublic,
+        });
+        await interaction.editReply(payloadStatus).catch(() => {});
+
+        if (interaction.channel) {
+          interaction.channel
+            .send(`<@${interaction.user.id}> ${hasil.pesan}`)
+            .then((msg) => setTimeout(() => msg.delete().catch(() => {}), 10_000))
+            .catch(() => {});
         }
-
-        return interaction.editReply(
-          hasil.ok ? `<@${interaction.user.id}> ${hasil.pesan}` : hasil.pesan
-        );
+        return;
       }
+
+      return interaction.followUp({
+        content: hasil.pesan,
+        flags: MessageFlags.Ephemeral,
+      });
+    }
 
       // Tombol Play Upcoming dari balasan /play
       if (interaction.customId.startsWith("btn_playnext_")) {
@@ -2794,6 +3016,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
 
       if (interaction.customId === "btn_stop") {
+        arsipSesiIdle.delete(interaction.guildId);
         await player.destroy();
         return interaction.reply({
           content: `⏹️ <@${interaction.user.id}> menghentikan musik & mereset playlist sesi.`,
